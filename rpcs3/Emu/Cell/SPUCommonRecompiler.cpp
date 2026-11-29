@@ -1655,10 +1655,12 @@ void spu_cache::initialize(bool build_existing_cache)
 				if (func_i < passed_count + sec.funcs.size())
 				{
 					const usz func_idx = func_i - passed_count;
+					const usz next_idx = func_idx + 1;
 					sec_addr = sec.vaddr;
 					func_addr = ::at32(sec.funcs, func_idx);
 					inst_data = { sec.inst_data.data(), sec.inst_data.size() };
-					next_func = sec.funcs.size() >= func_idx ? ::narrow<u32>(sec_addr + inst_data.size() * 4) : sec.funcs[func_idx];
+					const u32 sec_end = ::narrow<u32>(sec_addr + inst_data.size() * 4);
+					next_func = next_idx >= sec.funcs.size() ? sec_end : std::min<u32>(sec.funcs[next_idx], sec_end);
 					break;
 				}
 
@@ -4034,6 +4036,22 @@ void spu_recompiler_base::old_interpreter(spu_thread& spu, void* ls, u8* /*rip*/
 		}
 
 		const u32 op = *reinterpret_cast<const be_t<u32>*>(base + spu.pc);
+#ifdef __APPLE__
+		if (spu.interp_fallback && g_cfg.core.spu_block_size != spu_block_size_type::safe)
+		{
+			switch (g_spu_itype.decode(op))
+			{
+			case spu_itype::BRSL:
+			case spu_itype::BRASL:
+			case spu_itype::BISL:
+			case spu_itype::BISLED:
+				// A compiled return trusts the stack mirror entry at this sp, and only a compiled call refreshes it
+				spu.stack_mirror[(spu.gpr[1]._u32[3] & 0x3fff0) >> 4] = v128::from64p(umax);
+				break;
+			default: break;
+			}
+		}
+#endif
 #ifdef SPU_ASYNC_COMPILE
 		const u32 pc_before = spu.pc;
 #endif
