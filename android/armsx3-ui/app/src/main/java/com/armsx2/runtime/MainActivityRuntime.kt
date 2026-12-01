@@ -375,13 +375,6 @@ open class MainActivityRuntime : ComponentActivity() {
         @JvmField
         val eState = mutableStateOf(EmuState.STOPPED)
 
-        /**
-         * Whether ZeroFG was switched on when the running game started. ZeroFG makes its own GPU
-         * device as the renderer starts, so switched on later it only starts after a restart, and
-         * the in-game menus say so (zeroFgNeedsRestart). Set by applyRendererPrefs at every boot.
-         */
-        val zeroFgAtBoot = mutableStateOf(false)
-
         // Active quick save/load slot (0-9), cycled by the "Cycle Save Slot"
         // hotkey. Quick Save/Load State hotkeys read this so users aren't pinned
         // to slot 0.
@@ -931,7 +924,6 @@ open class MainActivityRuntime : ComponentActivity() {
             // made it two hops, and for a title whose alias chains on, the renderer read another
             // key's settings: Sonic '06 resolved hwScaler 0 with 720 saved for it.
             var resolved = com.armsx2.config.ConfigStore.resolveForGame(currentGame.value?.settingsKey)
-            zeroFgAtBoot.value = resolved.ps3.zeroFg != 0
             // Build immutable input maps before the VM starts so the first ABXY
             // edge never pays SharedPreferences parsing on the UI thread.
             ControllerMappings.warmRuntimeCaches()
@@ -2556,6 +2548,7 @@ open class MainActivityRuntime : ComponentActivity() {
         applyEmulationOrientation()
         com.armsx2.GridLabels.load()
         com.armsx2.EnglishTitles.load()
+        com.armsx2.CoverSource.load()
         com.armsx2.CustomNames.load()
         com.armsx2.HiddenGames.load()
         com.armsx2.AutoPlaylists.load()
@@ -3232,6 +3225,14 @@ open class MainActivityRuntime : ComponentActivity() {
                 KeyEvent.ACTION_DOWN -> heldKeys.add(kc)
                 KeyEvent.ACTION_UP -> heldKeys.remove(kc)
             }
+        }
+        // The pad does nothing while XMB mode powers down: XMB mode is already off behind the black
+        // and the intro, and the library there would take the presses (Cross would start the
+        // highlighted game). After the held-key bookkeeping above, so the release of the Cross that
+        // chose Exit still clears it. The phone's volume keys stay the system's.
+        if (com.armsx2.ui.xmb.XmbShutdown.running.value) {
+            if (isVolumeKey(kc)) return false
+            return true
         }
         // Track the active gamepad so PS2 rumble routes to its vibrator.
         if (event.isFromSource(InputDevice.SOURCE_GAMEPAD) ||
@@ -4755,6 +4756,10 @@ open class MainActivityRuntime : ComponentActivity() {
         // Mirror the key-event routing priority so the analog stick drives every
         // surface the D-pad does.
         when {
+            // Leaving XMB mode: nothing moves in the library behind the black and the intro (the
+            // key path holds the pad the same way). The held direction's repeat stops as usual on
+            // release, since the motion itself is still read.
+            com.armsx2.ui.xmb.XmbShutdown.running.value -> {}
             com.armsx2.ui.home.LibraryKeyboard.visible.value -> {
                 // Controller search keyboard owns the stick/HAT/D-pad while it's up
                 // (this is the RP6 path — its D-pad arrives here as a HAT axis).
@@ -4963,6 +4968,8 @@ open class MainActivityRuntime : ComponentActivity() {
     }
 
     private fun handleControllerUiScroll(velocityY: Float) {
+        // Nor does the right stick scroll it while XMB mode powers down (see fireNavMove).
+        if (com.armsx2.ui.xmb.XmbShutdown.running.value) return
         if (WindowImpl.overlayVisible.value) {
             com.armsx2.ui.settings.SettingsControllerNav.setScrollVelocity(velocityY)
         } else if (com.armsx2.ui.home.HomeInputController.active()) {
