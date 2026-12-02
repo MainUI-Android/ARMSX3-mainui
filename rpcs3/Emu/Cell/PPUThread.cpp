@@ -5184,7 +5184,12 @@ extern void ppu_precompile(std::vector<std::string>& dir_queue, std::vector<ppu_
 			}
 
 			// Check ELF filename
+#ifdef __APPLE__
+			// Other executables compile when the game starts them, so a boot does not wait for ones it may never run.
+			if ((upper.ends_with(".ELF") || upper.ends_with(".SELF")) && Emu.GetBoot() != dir_queue[i] + entry.name && Emu.GetBootMode() == boot_mode::cache_builder)
+#else
 			if ((upper.ends_with(".ELF") || upper.ends_with(".SELF")) && Emu.GetBoot() != dir_queue[i] + entry.name)
+#endif
 			{
 				// Get full path
 				file_queue.emplace_back(dir_queue[i] + entry.name, 0, entry.size);
@@ -6357,7 +6362,9 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 	// Each jit_compiler's code lives in one pool-3 unit of MemoryManager1::c_max_size (JITLLVM.cpp).
 	// At 100 modules a large title overflowed the unit and allocate() aborted; at 50 the largest
 	// unit seen is about 38 MiB. Change this and c_max_size together.
-	constexpr u32 c_modules_per_jit = 50;
+	// A 4 GB device takes 16: each group's symbol resolver declares every function in the group, and compiling it is
+	// the highest memory point of a first boot.
+	const u32 c_modules_per_jit = utils::low_memory_device() ? 16 : 50;
 #else
 	constexpr u32 c_modules_per_jit = 100;
 #endif
