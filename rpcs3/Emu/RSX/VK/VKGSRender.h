@@ -314,6 +314,9 @@ private:
 	// resolution (vk::frame_gen::capture_game_frame): they are scaled into the same area with the
 	// same filter, then get the overlays drawn on them just as the real frame did.
 	areai m_framegen_present_area {};
+	// Where the real frame's overlays went: the present area, unless Vertical Stretch moved the
+	// picture out of the fitted rect the overlays keep.
+	areai m_framegen_overlay_area {};
 	VkFilter m_framegen_filter = VK_FILTER_LINEAR;
 
 	// Whether frame generation was on when the swapchain was built. The present mode depends on it
@@ -370,6 +373,19 @@ private:
 	u64 m_current_renderpass_key = 0;
 	VkRenderPass m_cached_renderpass = VK_NULL_HANDLE;
 	std::vector<vk::image*> m_fbo_images;
+
+	// How clears were done, for a log line every 30 s. RSX thread only.
+	struct
+	{
+		u64 on_load = 0;       // Began their pass with LOAD_OP_CLEAR
+		u64 depth_on_load = 0; // ...and cleared depth that way
+		u64 in_place = 0;      // vkCmdClearAttachments, mostly inside a pass that was already open
+		u64 partial = 0;       // Covered part of the framebuffer, so in place too
+		u64 calls = 0;
+		u64 window_start = 0;
+	} m_clear_stats;
+
+	bool clear_on_load(const std::vector<VkClearAttachment>& clears, bool full_frame);
 #ifdef __APPLE__
 	// Stand-ins for write-masked MRT slots that alias an earlier slot's surface
 	std::unordered_map<u64, std::unique_ptr<vk::viewable_image>> m_mrt_alias_dummies;
@@ -410,6 +426,10 @@ private:
 	// this upright image, exactly as it would in an unturned swapchain image, and turns it into the
 	// swapchain image as its last pass. Window-sized; null while the swapchain is not turned.
 	std::unique_ptr<vk::viewable_image> m_prerotation_frame;
+
+	// Vertical Stretch (flip()): the rows of the game's image still on screen once the stretched
+	// picture runs past the window's top or bottom. Null until a stretch needs it.
+	std::unique_ptr<vk::viewable_image> m_vertical_stretch_rows;
 
 	// ARMSX3 remote play (android/src/remote_play.cpp, Emu/RSX/remote_capture.h). Each captured frame is
 	// drawn on the GPU into a slot and marked done by a GPU-written sequence number; the app's video
