@@ -57,6 +57,7 @@ namespace vk
 		VkPhysicalDeviceMultiDrawFeaturesEXT multidraw_info{};
 		VkPhysicalDeviceProvokingVertexFeaturesEXT provoking_vertex_info{};
 		VkPhysicalDeviceShaderDrawParametersFeatures shader_draw_parameters_info{};
+		VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT roaa_info{};
 
 		// Core features
 		shader_support_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
@@ -77,6 +78,18 @@ namespace vk
 			fbo_loops_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT;
 			fbo_loops_info.pNext = features2.pNext;
 			features2.pNext      = &fbo_loops_info;
+		}
+
+		// MaliSX2 only (see optional_features_support.malisx2). Nothing else asks for this, so every
+		// other driver keeps the feature chain it had.
+		const bool is_malisx2 = props.vendorID == 0x13B5 &&
+			(std::string_view(driver_properties.driverInfo).find("malisx2") != umax ||
+			 std::string_view(driver_properties.driverInfo).find("libmali") != umax);
+		if (is_malisx2 && device_extensions.is_supported(VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME))
+		{
+			roaa_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT;
+			roaa_info.pNext = features2.pNext;
+			features2.pNext = &roaa_info;
 		}
 
 		if (device_extensions.is_supported(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME))
@@ -202,6 +215,19 @@ namespace vk
 		optional_features_support.extended_device_fault = !!device_fault_info.deviceFault;
 		optional_features_support.extended_dynamic_state = !!extended_dynamic_state_info.extendedDynamicState;
 		optional_features_support.provoking_vertex_last = !!provoking_vertex_info.provokingVertexLast;
+
+		// Whether a render pass may mix first- and last-vertex pipelines. Where it may not, the first
+		// pipeline bound in a pass sets the mode for every draw in it (MaliSX2 0.6).
+		if (optional_features_support.provoking_vertex_last)
+		{
+			VkPhysicalDeviceProvokingVertexPropertiesEXT provoking_vertex_props{};
+			provoking_vertex_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_PROPERTIES_EXT;
+			VkPhysicalDeviceProperties2 props2{};
+			props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+			props2.pNext = &provoking_vertex_props;
+			vkGetPhysicalDeviceProperties2(dev, &props2);
+			optional_features_support.provoking_vertex_per_pipeline = !!provoking_vertex_props.provokingVertexModePerPipeline;
+		}
 		optional_features_support.shader_draw_parameters = !!shader_draw_parameters_info.shaderDrawParameters;
 
 		// ARMSX3: Mali r44p1 faults on the attachment feedback loop path.
@@ -217,7 +243,20 @@ namespace vk
 		// builds take this path correctly, so blocking ARM outright would cost all of them
 		// for one bad blob. driver_properties is already populated here --
 		// get_physical_device_properties_0() runs before this function.
+		optional_features_support.malisx2 = is_malisx2;
+		optional_features_support.rasterization_order_color = is_malisx2 && !!roaa_info.rasterizationOrderColorAttachmentAccess;
+		// MaliSX2 skips the write-back of an attachment stored with STORE_OP_NONE and leaves the image as
+		// it was (malisx2 src/vk/mali_fb.c, att_store); passes that never write depth use it for depth.
+		optional_features_support.store_op_none = is_malisx2 && device_extensions.is_supported(VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME);
+		if (is_malisx2)
+		{
+			rsx_log.notice("MaliSX2 driver detected (%s); in-tile ordered reads %s.", driver_properties.driverInfo,
+				optional_features_support.rasterization_order_color ? "on" : "unavailable");
+		}
+
+		// MaliSX2 reports Arm's r44p1 identity but is a different driver: Arm's blob rules don't apply.
 		if (optional_features_support.framebuffer_loops &&
+			!is_malisx2 &&
 			props.vendorID == 0x13B5 &&
 			std::string_view(driver_properties.driverInfo).find("r44p1") != umax)
 		{
@@ -226,6 +265,20 @@ namespace vk
 		}
 
 		features = features2.features;
+
+		// MaliSX2 offers depthBounds by doing the test in the fragment shader (no Mali has one in
+		// hardware). A pipeline with the test loses early depth testing and primitive reordering, so
+		// overdraw gets shaded. Off on MaliSX2, as on any GPU without the test: RSX then skips it.
+		// ARMSX3_MALISX2_DEPTH_BOUNDS=1 in driver_env.txt keeps the driver's emulation.
+		if (is_malisx2 && features.depthBounds)
+		{
+			const char* keep = std::getenv("ARMSX3_MALISX2_DEPTH_BOUNDS");
+			if (!keep || keep[0] != '1')
+			{
+				features.depthBounds = VK_FALSE;
+				rsx_log.notice("MaliSX2: depth bounds test off (the driver emulates it in the fragment shader).");
+			}
+		}
 
 		descriptor_indexing_support.supported = true; // VK_API_VERSION_1_2
 #define SET_DESCRIPTOR_BITFLAG(field, bit) if (descriptor_indexing_info.field) descriptor_indexing_support.update_after_bind_mask |= (1ull << bit)
@@ -497,8 +550,11 @@ namespace vk
 		const bool adreno_fp16_ok =
 			fp16_vendor == driver_vendor::TURNIP ||
 			(fp16_vendor == driver_vendor::ADRENO && props.driverVersion >= s_adreno_fp16_min_driver);
+		// MaliSX2 compiles with Mesa's Mali compiler, not Arm's, and advertises shaderFloat16 on
+		// every Mali it drives; games draw with it on several Malis (12-07). Arm's own driver keeps the fp32 path.
+		const bool malisx2_fp16_ok = optional_features_support.malisx2;
 
-		if (!adreno_fp16_ok && is_MOBILE(get_driver_vendor()) && shader_types_support.allow_float16)
+		if (!adreno_fp16_ok && !malisx2_fp16_ok && is_MOBILE(get_driver_vendor()) && shader_types_support.allow_float16)
 		{
 			// Adreno advertises shaderFloat16, but its shader compiler rejects the
 			// SPIR-V RPCS3 generates with native float16_t in it -- every game
@@ -513,6 +569,10 @@ namespace vk
 			// float16 with float32 costs some bandwidth and renders correctly.
 			rsx_log.warning("Mobile GPU: disabling native float16 shader types (driver shader compiler rejects them).");
 			shader_types_support.allow_float16 = false;
+		}
+		else if (malisx2_fp16_ok)
+		{
+			rsx_log.notice("MaliSX2: native float16 shader types %s.", shader_types_support.allow_float16 ? "enabled" : "not advertised");
 		}
 
 		// Not on the Qualcomm proprietary driver: using it leaks driver memory until the
@@ -1031,6 +1091,16 @@ namespace vk
 			requested_extensions.push_back(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
 		}
 
+		if (pgpu->optional_features_support.rasterization_order_color)
+		{
+			requested_extensions.push_back(VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME);
+		}
+
+		if (pgpu->optional_features_support.store_op_none)
+		{
+			requested_extensions.push_back(VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME);
+		}
+
 		if (pgpu->optional_features_support.barycentric_coords)
 		{
 			requested_extensions.push_back(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
@@ -1145,7 +1215,8 @@ namespace vk
 
 		if (!pgpu->features.depthBounds)
 		{
-			rsx_log.error("Your GPU does not support depth bounds testing. Graphics may not render correctly.");
+			if (!pgpu->optional_features_support.malisx2)
+				rsx_log.error("Your GPU does not support depth bounds testing. Graphics may not render correctly.");
 			enabled_features.depthBounds = VK_FALSE;
 		}
 
@@ -1326,6 +1397,15 @@ namespace vk
 			fbo_loop_features.attachmentFeedbackLoopLayout = VK_TRUE;
 			fbo_loop_features.pNext = const_cast<void*>(device.pNext);
 			device.pNext = &fbo_loop_features;
+		}
+
+		VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT roaa_features{};
+		if (pgpu->optional_features_support.rasterization_order_color)
+		{
+			roaa_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT;
+			roaa_features.rasterizationOrderColorAttachmentAccess = VK_TRUE;
+			roaa_features.pNext = const_cast<void*>(device.pNext);
+			device.pNext = &roaa_features;
 		}
 
 		VkPhysicalDeviceSynchronization2FeaturesKHR synchronization2_info{};

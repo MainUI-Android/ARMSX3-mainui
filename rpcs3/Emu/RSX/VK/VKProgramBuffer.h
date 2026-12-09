@@ -2,6 +2,8 @@
 #include "VKVertexProgram.h"
 #include "VKFragmentProgram.h"
 #include "VKPipelineCompiler.h"
+#include "VKHelpers.h"
+#include "vkutils/device.h"
 #include "vk_vspec.h"
 #include "../Program/ProgramStateCache.h"
 
@@ -16,6 +18,26 @@ namespace vk
 		using pipeline_type = vk::glsl::program;
 		using pipeline_storage_type = std::unique_ptr<vk::glsl::program>;
 		using pipeline_properties = vk::pipeline_props;
+
+		// Last-vertex mode for flat shading. Where the driver takes the mode per render pass instead of per
+		// pipeline (provokingVertexModePerPipeline false, MaliSX2 0.6), every pipeline uses last: only
+		// flat colours depend on it (the other flat outputs are the same on every vertex), so this is
+		// right for smooth draws too, and a pass that mixes flat and smooth draws stays correct.
+		static bool use_last_provoking_vertex(const vertex_program_type& vertexProgramData)
+		{
+			if (vertexProgramData.Flags() & RSX_SHADER_CONTROL_FLAT_SHADING)
+			{
+				return true;
+			}
+
+			const auto* dev = vk::get_current_renderer();
+			// MaliSX2 too, though it reports the mode per pipeline: on Valhall and later the hardware
+			// keeps one mode per render pass, every one of our fragment shaders reads a flat input
+			// (draw_params_payload), and a draw in the other mode ends the pass and reloads every target.
+			// One mode for all pipelines never splits a pass.
+			return dev && dev->get_provoking_vertex_last_support() &&
+				(!dev->get_provoking_vertex_per_pipeline_support() || dev->get_malisx2());
+		}
 
 		static
 			void recompile_fragment_program(const RSXFragmentProgram& RSXFP, fragment_program_type& fragmentProgramData, usz ID)
@@ -66,10 +88,22 @@ namespace vk
 			}
 #endif
 
-			if (vertexProgramData.Flags() & RSX_SHADER_CONTROL_FLAT_SHADING)
+			if (use_last_provoking_vertex(vertexProgramData))
 			{
 				compiler_flags |= vk::pipe_compiler::USE_LAST_PROVOKING_VERTEX;
 			}
+
+			// ARMSX3: a pipeline that could not be created is remembered, so its skipped draws do not
+			// show the shader compilation hint forever (VKGSRender::load_program)
+			callback = [callback = std::move(callback), vp_id = vertexProgramData.id, fp_id = fragmentProgramData.id](pipeline_storage_type& pipeline)
+			{
+				if (!pipeline && vk::take_pipeline_failure())
+				{
+					vk::note_failed_programs(vp_id, fp_id);
+				}
+
+				return callback(pipeline);
+			};
 
 			if (vertexProgramData.vspec_inputs)
 			{
@@ -111,7 +145,7 @@ namespace vk
 			compiler_flags |= vk::pipe_compiler::SEPARATE_SHADER_OBJECTS;
 			compiler_flags |= vk::pipe_compiler::VERTEX_FETCH_SPEC_INPUTS;
 
-			if (vertexProgramData.Flags() & RSX_SHADER_CONTROL_FLAT_SHADING)
+			if (use_last_provoking_vertex(vertexProgramData))
 			{
 				compiler_flags |= vk::pipe_compiler::USE_LAST_PROVOKING_VERTEX;
 			}

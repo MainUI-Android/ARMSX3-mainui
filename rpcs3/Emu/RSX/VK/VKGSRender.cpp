@@ -672,9 +672,14 @@ VKGSRender::VKGSRender(rsx::context* ctx, rsx::display_output* output) noexcept 
 	m_texbuffer_view_size = std::min(limits.maxTexelBufferElements, VK_ATTRIB_RING_BUFFER_SIZE_M * 0x100000u);
 
 	// Initialize bulk allocators
+	// Vertex env entries are 96 bytes, but the shader indexes them from the start of a UBO window
+	// ((offset - window start) / 96). Keep every block and every window start on a multiple of
+	// 768 (the LCM of 256 and 96) so the index is exact at any maxUniformBufferRange. With a 1 MiB
+	// limit, 256-aligned windows started 32 or 64 bytes off and two of every three windows read
+	// the wrong entry.
 	m_vertex_env_allocator = std::make_unique<rsx::data_heap::bulk_allocator<256, 96>>(
 		m_vertex_env_ring_info,
-		std::min<u32>(limits.maxUniformBufferRange / 96u, 1024u));
+		std::min<u32>(limits.maxUniformBufferRange / 96u, 1024u) & ~7u);
 
 	m_transform_constants_allocator = std::make_unique<rsx::data_heap::bulk_allocator<256, 16>>(
 		m_transform_constants_ring_info,
@@ -2123,6 +2128,18 @@ void VKGSRender::clear()
 		// A fast clear needs the mask to cover every channel of the format
 		const bool use_fast_clear = info.color_mask_full;
 
+		// A clear inside the open pass writes like a draw: reads of these targets made earlier in the
+		// pass with their barrier left out must be ordered first (render_target::post_texture_barrier)
+		vk::g_draw_write_channels = 0xF;
+		for (const auto& index : res()->surface_cache.m_bound_render_target_ids)
+		{
+			auto* surface = res()->surface_cache.m_bound_render_targets[index].second;
+			if (surface->selfread_reads_unordered_with_this_write(*m_current_command_buffer))
+			{
+				surface->post_texture_barrier(*m_current_command_buffer);
+			}
+		}
+
 		if (!use_fast_clear || !full_frame)
 		{
 			// If we're not clobber all the memory, a barrier is required
@@ -2192,9 +2209,21 @@ void VKGSRender::clear()
 		res()->surface_cache.on_write({ update_color, update_color, update_color, update_color }, update_z);
 	}
 
+	if (update_color)
+	{
+		// A clear inside an open pass writes the targets like a draw (render_target::texture_barrier)
+		for (auto& rtt : res()->surface_cache.m_bound_render_targets)
+		{
+			if (auto surface = std::get<1>(rtt))
+			{
+				surface->selfread_written = 0xF;
+			}
+		}
+	}
+
 	if (!clear_descriptors.empty() && !clear_on_load(clear_descriptors, full_frame))
 	{
-		begin_render_pass();
+		begin_render_pass(update_z);
 		vkCmdClearAttachments(*m_current_command_buffer, ::size32(clear_descriptors), clear_descriptors.data(), 1, &region);
 	}
 }
@@ -2775,7 +2804,9 @@ bool VKGSRender::load_program()
 
 		vk::leave_uninterruptible();
 
-		if (m_prog_buffer->check_cache_missed())
+		// ARMSX3: not for a pipeline that failed, whose draws are skipped for good
+		if (m_prog_buffer->check_cache_missed() &&
+			!(!m_program && m_vertex_prog && m_fragment_prog && vk::programs_failed(m_vertex_prog->id, m_fragment_prog->id)))
 		{
 			// Notify the user with HUD notification
 			if (g_cfg.misc.show_shader_compilation_hint)
@@ -2872,7 +2903,9 @@ void VKGSRender::load_program_env()
 	const bool update_fragment_constants = m_stale_constants.test(rsx::draw_state_t::group::fragment_constants);
 	const bool update_vertex_env = m_ctx->draw_state.dirty.test(rsx::draw_state_t::group::vertex_env);
 	const bool update_fragment_env = m_ctx->draw_state.dirty.test(rsx::draw_state_t::group::fragment_env);
-	const bool update_fragment_texture_env = m_ctx->draw_state.dirty.test(rsx::draw_state_t::group::fragment_texture_env);
+	// The self-read flags are per draw (load_texture_env), so a change in them needs a fresh upload too
+	const bool update_fragment_texture_env = m_ctx->draw_state.dirty.test(rsx::draw_state_t::group::fragment_texture_env) ||
+		m_selfread_tex_mask != m_selfread_uploaded_mask;
 	const bool update_instruction_buffers = (m_interpreter_state.test(rsx::draw_state_t::group::programs) && is_interpreter);
 	const bool update_raster_env = (m_ctx->draw_state.stipple.enabled && m_ctx->draw_state.dirty.test(rsx::draw_state_t::group::stipple));
 	const bool update_instancing_data = REGS(m_ctx)->current_draw_clause.is_trivial_instanced_draw;
@@ -2889,7 +2922,7 @@ void VKGSRender::load_program_env()
 		m_vertex_env_ring_info.unmap();
 		m_vertex_env_dynamic_offset = mem;
 
-		m_vertex_env_buffer_info = m_vertex_env_ring_info.window<256>(m_vertex_env_dynamic_offset, 96, m_device->ubo_window_size(gpu_limits.maxUniformBufferRange));
+		m_vertex_env_buffer_info = m_vertex_env_ring_info.window<768>(m_vertex_env_dynamic_offset, 96, m_device->ubo_window_size(gpu_limits.maxUniformBufferRange));
 		m_vertex_env_dynamic_offset -= m_vertex_env_buffer_info.offset;
 	}
 
@@ -2976,6 +3009,18 @@ void VKGSRender::load_program_env()
 	{
 		m_texture_parameters_dynamic_offset = m_fragment_texture_params_ring_info.static_alloc<256, 768>();
 		auto buf = m_fragment_texture_params_ring_info.map(m_texture_parameters_dynamic_offset, 768);
+
+		if (vk::selfread_mode() == vk::selfread_mode_t::check)
+		{
+			// Applied here, at the upload, because the control words are rebuilt elsewhere whenever texture state changes
+			for (u32 refs = m_ctx->program.fp_metadata.referenced_textures_mask, i = 0; refs; refs >>= 1, ++i)
+			{
+				if (!(refs & 1)) continue;
+				auto& control = m_ctx->program.fragment_program.texture_params[i].control;
+				control = (m_selfread_tex_mask & (1u << i)) ? (control | (1u << vk::selfread_control_bit)) : (control & ~(1u << vk::selfread_control_bit));
+			}
+			m_selfread_uploaded_mask = m_selfread_tex_mask;
+		}
 
 		m_ctx->program.fragment_program.texture_params.write_to(buf, m_ctx->program.fp_metadata.referenced_textures_mask);
 		m_fragment_texture_params_ring_info.unmap();

@@ -607,6 +607,12 @@ namespace armsx3::bridge::title_config
 		{"BLES00875", "Core:\n  PPU Event Wake-Up Delay: 35\n"},
 		{"BLJM60180", "Core:\n  PPU Event Wake-Up Delay: 35\n"},
 		{"BLUD80019", "Core:\n  PPU Event Wake-Up Delay: 35\n"},
+		// Metal Gear Rising: Revengeance: Accurate SPU DMA on (see the Android table), and (US, JP) a 10 ms
+		// audio buffer, as RPCS3's wiki recommends.
+		{"BLUS31045", "Core:\n  Accurate SPU DMA: true\nAudio:\n  Desired Audio Buffer Duration: 10\n"},
+		{"BLJM60554", "Core:\n  Accurate SPU DMA: true\nAudio:\n  Desired Audio Buffer Duration: 10\n"},
+		{"BLES01750", "Core:\n  Accurate SPU DMA: true\n"},
+		{"NPEB01228", "Core:\n  Accurate SPU DMA: true\n"},
 
 		// Tied to the bundled raw SPU park fix; this lowers the VRAM cap from the iOS default for this title.
 		{"BLUS30203", "Core:\n  SPU MMIO Delay Enabled: true\n  SPU MMIO Delay: 300\n  Pause Game During SPU Compilation: true\nVideo:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n"},
@@ -619,6 +625,21 @@ namespace armsx3::bridge::title_config
 		{"NPEB01032", "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n"},
 		{"NPUB90789", "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n"},
 		{"NPEB90434", "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n"},
+
+		// God of War Collection (discs, PSN, and the separate HD releases): fine at 3072 MB, not at Android's 2048 MB phone cap. On iOS this lowers the VRAM cap from the iOS default.
+		{"BCUS98229", "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n"},
+		{"BCES00791", "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n"},
+		{"BCES00800", "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n"},
+		{"BLJM60200", "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n"},
+		{"NPJA00066", "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n"},
+		{"NPUA80490", "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n"},
+		{"NPEA00255", "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n"},
+		{"NPHA80104", "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n"},
+		{"NPJA00061", "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n"},
+		{"NPUA80491", "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n"},
+		{"NPEA00256", "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n"},
+		{"NPJA00062", "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n"},
+		{"NPHA80105", "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n"},
 
 		// Without it the RSDX job system stops an SPU with STOP 0 after a while.
 		{"BLUS30612", "Core:\n  MFC Commands Shuffling Limit: 1\n"},
@@ -682,6 +703,17 @@ namespace armsx3::bridge::title_config
 
 		// Blur: its splash video went black with background SPU compiling on and played with the pause on, so it keeps the pause off.
 		{"BLUS30295", "Core:\n  Pause Game During SPU Compilation: false\n"},
+
+		// Hatsune Miku: Project DIVA F 2nd: with Accurate SPU DMA off, the stage's yellow cubes draw with patches cut out of their texture.
+		{"BLES02029", "Core:\n  Accurate SPU DMA: true\n"},
+		{"BLUS31431", "Core:\n  Accurate SPU DMA: true\n"},
+		{"BLJM61079", "Core:\n  Accurate SPU DMA: true\n"},
+		{"BLAS50723", "Core:\n  Accurate SPU DMA: true\n"},
+		{"NPEB02013", "Core:\n  Accurate SPU DMA: true\n"},
+		{"NPUB31488", "Core:\n  Accurate SPU DMA: true\n"},
+		{"NPJB00435", "Core:\n  Accurate SPU DMA: true\n"},
+		{"NPHB00706", "Core:\n  Accurate SPU DMA: true\n"},
+		{"NPJB90705", "Core:\n  Accurate SPU DMA: true\n"},
 	};
 
 	// iOS-only rows, kept apart so the table above stays Android's entry for entry. A row here wins over the same serial above, and tests allow that overlap only for the serials they name.

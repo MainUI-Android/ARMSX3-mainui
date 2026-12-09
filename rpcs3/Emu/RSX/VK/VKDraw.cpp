@@ -8,6 +8,8 @@
 #include "vk_vspec.h"
 #include "vkutils/gpu_timer.h"
 #include "Emu/RSX/rsx_profiler.h"
+#include "Emu/Memory/vm.h"
+#include <unordered_set>
 #include "vkutils/buffer_object.h"
 #include "vkutils/chip_class.h"
 #if defined(__APPLE__) && defined(ARCH_ARM64)
@@ -57,11 +59,40 @@ namespace vk
 		}
 	}
 
+	// MaliSX2: a render target that an earlier pass drew, sampled by a fragment shader while another
+	// pass is open, needs no barrier and no layout change. The earlier pass's writes were made
+	// readable when it ended (vk::end_renderpass), and the driver keeps no layouts. Recording the
+	// transition would only end the open pass: one tile store and reload of every attachment.
+	// Not for a target of the open pass (that is a self-read), vertex-stage reads, or MSAA.
+	bool malisx2_read_needs_no_transition(const vk::command_buffer& cmd, const vk::image* raw, VkPipelineStageFlags dst_stage, const vk::framebuffer_holder* draw_fbo)
+	{
+		if (dst_stage != VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT || raw->samples() > 1 || !draw_fbo)
+		{
+			return false;
+		}
+
+		if (!vk::get_current_renderer()->get_malisx2() || vk::get_open_renderpass_framebuffer(cmd) != draw_fbo->value)
+		{
+			return false;
+		}
+
+		for (const auto& att : draw_fbo->attachments)
+		{
+			if (att->image() == raw)
+			{
+				return false;
+			}
+		}
+
+		return true;
+	}
+
 	void validate_image_layout_for_read_access(
 		vk::command_buffer& cmd,
 		vk::image_view* view,
 		VkPipelineStageFlags dst_stage,
-		const rsx::sampled_image_descriptor_base* sampler_state)
+		const rsx::sampled_image_descriptor_base* sampler_state,
+		const vk::framebuffer_holder* draw_fbo = nullptr)
 	{
 		switch (auto raw = view->image(); +raw->current_layout)
 		{
@@ -82,6 +113,13 @@ namespace vk
 			if (sampler_state->is_cyclic_reference) [[ unlikely ]]
 			{
 				// Nothing to do
+				break;
+			}
+
+			if (malisx2_read_needs_no_transition(cmd, raw, dst_stage, draw_fbo))
+			{
+				raw->current_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+				if (rsx::prof::enabled()) [[unlikely]] rsx::prof::g_rp_sites_saved++;
 				break;
 			}
 
@@ -119,6 +157,13 @@ namespace vk
 			ensure(sampler_state->upload_context == rsx::texture_upload_context::framebuffer_storage);
 			if (!sampler_state->is_cyclic_reference) [[ likely ]]
 			{
+				if (malisx2_read_needs_no_transition(cmd, raw, dst_stage, draw_fbo))
+				{
+					raw->current_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+					if (rsx::prof::enabled()) [[unlikely]] rsx::prof::g_rp_sites_saved++;
+					break;
+				}
+
 				// Standard pre-read barrier.
 				raw->change_layout(cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 				break;
@@ -133,8 +178,81 @@ namespace vk
 	}
 }
 
-void VKGSRender::begin_render_pass()
+void VKGSRender::begin_render_pass(bool writes_depth_stencil)
 {
+	// MaliSX2: new targets this pass draws to are cleared by it on load, not by a pass of their own
+	if (vk::has_pending_clears() && !vk::renderpass_has_no_attachments(m_current_renderpass_key)) [[unlikely]]
+	{
+		const u32 color_count = ::size32(m_draw_buffers);
+		const bool has_ds = m_fbo_images.size() > color_count;
+		const u32 attachment_count = color_count + (has_ds ? 1u : 0u);
+
+		if (color_count <= rsx::limits::color_buffers_count && m_fbo_images.size() == attachment_count)
+		{
+			std::array<VkClearValue, rsx::limits::color_buffers_count + 1> values{};
+			std::array<vk::render_target*, rsx::limits::color_buffers_count> cleared{};
+			u32 color_mask = 0;
+			VkImageAspectFlags ds_aspects = 0;
+
+			for (u32 i = 0; i < color_count; ++i)
+			{
+				if (auto* rtt = vk::try_as_rtt(m_fbo_images[i]); vk::take_pending_clear(rtt))
+				{
+					color_mask |= 1u << i;
+					values[i].color = { { 0.f, 0.f, 0.f, 1.f } };
+					cleared[i] = rtt;
+				}
+			}
+
+			vk::render_target* ds = has_ds ? vk::try_as_rtt(m_fbo_images[color_count]) : nullptr;
+			if (vk::take_pending_clear(ds))
+			{
+				ds_aspects = ds->aspect();
+				values[color_count].depthStencil = { 1.f, 255 };
+			}
+
+			if (color_mask || ds_aspects)
+			{
+				if (vk::begin_renderpass_cleared(*m_device, *m_current_command_buffer, m_current_renderpass_key, get_render_pass(),
+					m_draw_fbo->value, { positionu{0u, 0u}, sizeu{m_draw_fbo->width(), m_draw_fbo->height()} },
+					color_mask, ds_aspects, attachment_count, values.data()))
+				{
+					for (auto* rtt : cleared)
+					{
+						if (rtt) rtt->selfread_written = 0xF;
+					}
+					return;
+				}
+
+				// This pass is already open, so its loads are done: clear them the old way
+				for (auto* rtt : cleared)
+				{
+					if (rtt) rtt->clear_to_default(*m_current_command_buffer);
+				}
+				if (ds_aspects) ds->clear_to_default(*m_current_command_buffer);
+			}
+		}
+	}
+
+	// MaliSX2: a pass that never writes depth or stencil leaves the depth buffer as it was, so it
+	// starts without the depth write-back at its end (the store is a full copy of the buffer out
+	// of tile memory). The first draw or clear that does write ends that pass and starts the
+	// normal one here, before anything is written: the open pass is recorded as the normal pass,
+	// so without this check begin_renderpass would carry on in the one that does not store.
+	if (m_device->get_store_op_none_support() && vk::renderpass_key_has_depth(m_current_renderpass_key))
+	{
+		if (!writes_depth_stencil)
+		{
+			vk::begin_renderpass_no_depth_store(*m_device, *m_current_command_buffer, m_current_renderpass_key, get_render_pass(),
+				m_draw_fbo->value, { positionu{0u, 0u}, sizeu{m_draw_fbo->width(), m_draw_fbo->height()} });
+			return;
+		}
+
+		if (vk::renderpass_skips_depth_store(*m_current_command_buffer))
+		{
+			vk::end_renderpass(*m_current_command_buffer);
+		}
+	}
 
 	vk::begin_renderpass(
 		*m_current_command_buffer,
@@ -326,6 +444,214 @@ void VKGSRender::update_draw_state()
 	m_ctx->stats.setup_time += m_profiler.duration();
 }
 
+// Profiler only: each distinct self-read (a draw sampling a still-bound target) is logged once,
+// with what deciding whether it reads only the pixel it writes needs: both programs' ucode, the
+// draw's shape, the viewport, and the texture/target sizes and coordinate transform. Capped, and
+// reset with the profiler's own counters never, so a long run logs each shape once.
+void VKGSRender::log_selfread_signature(u32 index, const vk::image_view* view)
+{
+	static std::unordered_set<u64> s_seen;
+	if (s_seen.size() >= 256)
+	{
+		return;
+	}
+
+	const auto& vp = m_ctx->program.vertex_program;
+	const auto& fp = m_ctx->program.fragment_program;
+	const auto& clause = REGS(m_ctx)->current_draw_clause;
+	const u64 vp_hash = program_hash_util::vertex_program_utils::get_vertex_program_ucode_hash(vp);
+	const u64 fp_hash = program_hash_util::fragment_program_utils::get_fragment_program_ucode_hash(fp);
+	const u32 count = clause.get_elements_count();
+	const u64 sig = vp_hash ^ (fp_hash * 0x9E3779B97F4A7C15ull) ^ (u64{index} << 56) ^ (u64{static_cast<u8>(clause.primitive)} << 48) ^ (u64{std::min(count, 0xffffu)} << 32);
+	if (!s_seen.insert(sig).second)
+	{
+		return;
+	}
+
+	const auto& tex = REGS(m_ctx)->fragment_textures[index];
+	const auto* desc = static_cast<vk::texture_cache::sampled_image_descriptor*>(m_fs_sampler_descriptors[index].get());
+	const auto& x = desc->texcoord_xform;
+
+	std::string vp_hex, fp_hex;
+	for (usz w = vp.entry * 4; w < vp.data.size() && w < vp.entry * 4 + 128; ++w)
+	{
+		fmt::append(vp_hex, "%08x", vp.data[w]);
+	}
+	if (const auto* fp_data = static_cast<const be_t<u32>*>(fp.get_data()))
+	{
+		for (u32 w = 0; w < fp.ucode_length / 4 && w < 256; ++w)
+		{
+			fmt::append(fp_hex, "%08x", u32{fp_data[w]});
+		}
+	}
+
+	// The first vertices of an array draw, raw and big-endian as the guest wrote them, for every
+	// attribute the vertex program reads. Enough to tell where a full-screen quad lands.
+	std::string verts;
+	if (clause.command == rsx::draw_command::array && !clause.is_immediate_draw)
+	{
+		const u32 first = clause.min_index();
+		const u32 n = std::min<u32>(count, 6);
+		for (u32 a = 0; a < 16; ++a)
+		{
+			const auto& info = REGS(m_ctx)->vertex_arrays_info[a];
+			if (!(REGS(m_ctx)->vertex_attrib_input_mask() & (1u << a)) || !info.size() || !info.stride())
+			{
+				continue;
+			}
+
+			const u32 elem = std::min<u32>(rsx::get_vertex_type_size_on_host(info.type(), info.size()), 16);
+			const u32 base = rsx::get_address(m_ctx,
+				rsx::get_vertex_offset_from_base(REGS(m_ctx)->vertex_data_base_offset(), info.offset() & 0x7fffffff),
+				info.offset() >> 31);
+			fmt::append(verts, " a%u(t%u s%u st%u):", a, static_cast<u32>(info.type()), info.size(), info.stride());
+			for (u32 v = 0; v < n; ++v)
+			{
+				const u32 addr = base + (first + v) * info.stride();
+				if (!vm::check_addr(addr, vm::page_readable, elem))
+				{
+					verts += " ?";
+					break;
+				}
+				verts += ' ';
+				const u8* bytes = vm::_ptr<u8>(addr);
+				for (u32 b = 0; b < elem; ++b) fmt::append(verts, "%02x", bytes[b]);
+			}
+		}
+	}
+
+	rsx_log.notice("SELFREAD tex%u vp=%016llx fp=%016llx prim=%u count=%u cmd=%u inline=%d ranges=%u "
+		"tex=%ux%u fmt=0x%x min=%u mag=%u view=%ux%u aspect=%u xform scale=%f,%f bias=%f,%f clamp=%d "
+		"clip=%ux%u vpscale=%f,%f vpoffset=%f,%f center=%u origin=%u vpflags=0x%x fpctrl=0x%x tcmask=0x%x vpout=0x%x "
+		"verts=%s vp_ucode=%s fp_ucode=%s",
+		index, vp_hash, fp_hash, static_cast<u32>(clause.primitive), count, static_cast<u32>(clause.command),
+		clause.is_immediate_draw, clause.pass_count(),
+		tex.width(), tex.height(), tex.format(), static_cast<u32>(tex.min_filter()), static_cast<u32>(tex.mag_filter()),
+		view ? view->image()->width() : 0, view ? view->image()->height() : 0, view ? static_cast<u32>(view->image()->aspect()) : 0,
+		x.scale[0], x.scale[1], x.bias[0], x.bias[1], x.clamp,
+		REGS(m_ctx)->surface_clip_width(), REGS(m_ctx)->surface_clip_height(),
+		REGS(m_ctx)->viewport_scale_x(), REGS(m_ctx)->viewport_scale_y(),
+		REGS(m_ctx)->viewport_offset_x(), REGS(m_ctx)->viewport_offset_y(),
+		static_cast<u32>(REGS(m_ctx)->pixel_center()), static_cast<u32>(REGS(m_ctx)->shader_window_origin()),
+		vp.ctrl, fp.ctrl, fp.texcoord_control_mask, vp.output_mask,
+		verts, vp_hex, fp_hex);
+}
+
+namespace vk
+{
+	selfread_mode_t selfread_mode()
+	{
+		// On by default on MaliSX2 and Adreno. ARMSX3_SELFREAD=off|elide|check in driver_env.txt overrides it.
+		// Decided per device, not per process: the app can boot one game on the system driver and the
+		// next on MaliSX2 without restarting, and a mode fixed at the first boot would keep it off.
+		static const int s_override = []
+		{
+			if (const char* v = std::getenv("ARMSX3_SELFREAD"))
+			{
+				const std::string_view s = v;
+				if (s == "off") return static_cast<int>(selfread_mode_t::off);
+				if (s == "elide") return static_cast<int>(selfread_mode_t::elide);
+				if (s == "check") return static_cast<int>(selfread_mode_t::check);
+			}
+			return -1;
+		}();
+
+		// Adreno too, on both drivers: the A/B build ran it on Adreno testers' devices half the time with
+		// no glitches reported and no fps lost, and testers found that build smoother. A barrier is only
+		// left out when nothing has written the channels the draw reads since the last one.
+		const auto renderer = vk::get_current_renderer();
+		const auto vendor = vk::get_driver_vendor();
+		const bool default_on = renderer->get_malisx2() ||
+			vendor == vk::driver_vendor::ADRENO || vendor == vk::driver_vendor::TURNIP;
+		const selfread_mode_t mode = s_override >= 0 ? static_cast<selfread_mode_t>(s_override) :
+			default_on ? selfread_mode_t::elide : selfread_mode_t::off;
+
+		static selfread_mode_t s_logged = static_cast<selfread_mode_t>(0xff);
+		if (mode != s_logged)
+		{
+			s_logged = mode;
+			constexpr const char* names[] = { "off", "elide", "check" };
+			rsx_log.notice("Self-reads of the bound colour target: %s", names[static_cast<int>(mode)]);
+		}
+		return mode;
+	}
+}
+
+// A fragment texture that samples the colour target this draw renders to, in a way where a read at the
+// shaded pixel is the same texel: one sample per pixel, nearest filtering, normalized coordinates, the
+// whole surface at 1:1 with no clip or offset. Whether the shader's coordinate actually lands on the
+// shaded pixel is decided per pixel in the shader (_selfread_texel).
+bool VKGSRender::is_selfread_candidate(u32 index) const
+{
+	const auto* desc = static_cast<const vk::texture_cache::sampled_image_descriptor*>(m_fs_sampler_descriptors[index].get());
+	if (!desc || !desc->is_cyclic_reference || !desc->image_handle || desc->samples != 1 ||
+		desc->image_type != rsx::texture_dimension_extended::texture_dimension_2d)
+	{
+		return false;
+	}
+
+	const auto& x = desc->texcoord_xform;
+	if (x.clamp || x.scale[0] != 1.f || x.scale[1] != 1.f || x.bias[0] != 0.f || x.bias[1] != 0.f)
+	{
+		return false;
+	}
+
+	const auto& tex = REGS(m_ctx)->fragment_textures[index];
+	const auto min = tex.min_filter();
+	if ((tex.format() & CELL_GCM_TEXTURE_UN) || tex.mag_filter() != rsx::texture_magnify_filter::nearest ||
+		(min != rsx::texture_minify_filter::nearest && min != rsx::texture_minify_filter::nearest_nearest && min != rsx::texture_minify_filter::nearest_linear))
+	{
+		return false;
+	}
+
+	auto* image = desc->image_handle->image();
+	if (!image || image->aspect() != VK_IMAGE_ASPECT_COLOR_BIT || image->samples() != 1)
+	{
+		return false;
+	}
+
+	const auto* rtt = vk::try_as_rtt(image);
+	return rtt && rtt->matches_dimensions(static_cast<u16>(tex.width()), static_cast<u16>(tex.height()));
+}
+
+// Colour channels (VK_COLOR_COMPONENT_*) the current draw can change, over all its colour targets. A
+// channel is left alone when its write mask is off, or when hardware blending keeps it (result =
+// src * 0 + dst * 1, exact on every format). The single-channel formats remap the mask
+// (RSXCoreRenderer), so they count as changing everything, as does programmable blending.
+u8 VKGSRender::get_draw_color_write_channels() const
+{
+	const auto& regs = *REGS(m_ctx);
+	const auto format = regs.surface_color();
+	if (format == rsx::surface_color_format::b8 || format == rsx::surface_color_format::g8b8 ||
+		(m_ctx->program.fragment_program.ctrl & RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING))
+	{
+		return 0xF;
+	}
+
+	const auto keeps_dst = [](rsx::blend_equation eq, rsx::blend_factor src, rsx::blend_factor dst)
+	{
+		return src == rsx::blend_factor::zero && dst == rsx::blend_factor::one &&
+			(eq == rsx::blend_equation::add || eq == rsx::blend_equation::reverse_subtract);
+	};
+
+	const bool blending = !regs.logic_op_enabled();
+	const bool keeps_rgb = blending && keeps_dst(regs.blend_equation_rgb(), regs.blend_func_sfactor_rgb(), regs.blend_func_dfactor_rgb());
+	const bool keeps_a = blending && keeps_dst(regs.blend_equation_a(), regs.blend_func_sfactor_a(), regs.blend_func_dfactor_a());
+	const u32 blend_mask = regs.blend_enabled_mask();
+
+	u8 channels = 0;
+	for (int i = 0, count = static_cast<int>(std::max<usz>(m_draw_buffers.size(), 1)); i < count; ++i)
+	{
+		const bool blended = !!(blend_mask & (1u << i));
+		channels |= (regs.color_mask_r(i) && !(blended && keeps_rgb) ? VK_COLOR_COMPONENT_R_BIT : 0) |
+			(regs.color_mask_g(i) && !(blended && keeps_rgb) ? VK_COLOR_COMPONENT_G_BIT : 0) |
+			(regs.color_mask_b(i) && !(blended && keeps_rgb) ? VK_COLOR_COMPONENT_B_BIT : 0) |
+			(regs.color_mask_a(i) && !(blended && keeps_a) ? VK_COLOR_COMPONENT_A_BIT : 0);
+	}
+
+	return channels;
+}
+
 rsx::flags32_t VKGSRender::load_texture_env()
 {
 	// Per-draw texture cache search, surface-cache expiry tests and sampler lookup.
@@ -356,11 +682,41 @@ rsx::flags32_t VKGSRender::load_texture_env()
 
 	std::lock_guard lock(m_sampler_mutex);
 
+	// For render_target::texture_barrier: which unit of this draw's program is looking its texture up
+	const bool elide_selfreads = vk::selfread_mode() == vk::selfread_mode_t::elide;
+	const u8 draw_write_channels = elide_selfreads ? get_draw_color_write_channels() : 0xF;
+	vk::selfread_hint_t selfread_hint{};
+
 	for (u32 textures_ref = m_ctx->program.fp_metadata.referenced_textures_mask, i = 0; textures_ref; textures_ref >>= 1, ++i)
 	{
+		vk::g_selfread_hint = nullptr;
+
 		if (!(textures_ref & 1))
 		{
 			continue;
+		}
+
+		if (elide_selfreads)
+		{
+			const auto& ftex = REGS(m_ctx)->fragment_textures[i];
+			const auto min = ftex.min_filter();
+			if (ftex.enabled() && !(ftex.format() & CELL_GCM_TEXTURE_UN) &&
+				ftex.get_extended_texture_dimension() == rsx::texture_dimension_extended::texture_dimension_2d &&
+				ftex.mag_filter() == rsx::texture_magnify_filter::nearest &&
+				(min == rsx::texture_minify_filter::nearest || min == rsx::texture_minify_filter::nearest_nearest || min == rsx::texture_minify_filter::nearest_linear))
+			{
+				selfread_hint =
+				{
+					.program = &m_ctx->program.fragment_program,
+					.unit = i,
+					.remap = ftex.decoded_remap(),
+					.width = static_cast<u16>(ftex.width()),
+					.height = static_cast<u16>(ftex.height()),
+					.draw_write = draw_write_channels,
+					.alpha_kill = ftex.alpha_kill_enabled()
+				};
+				vk::g_selfread_hint = &selfread_hint;
+			}
 		}
 
 		if (!m_fs_sampler_descriptors[i])
@@ -588,6 +944,8 @@ rsx::flags32_t VKGSRender::load_texture_env()
 			border_color, compare_enabled, depth_compare_mode);
 	}
 
+	vk::g_selfread_hint = nullptr;
+
 	for (u32 textures_ref = m_ctx->program.vp_metadata.referenced_textures_mask, i = 0; textures_ref; textures_ref >>= 1, ++i)
 	{
 		if (!(textures_ref & 1))
@@ -672,7 +1030,21 @@ rsx::flags32_t VKGSRender::load_texture_env()
 			VK_FILTER_NEAREST, VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST, border_color);
 	}
 
+	vk::g_selfread_hint = nullptr;
 	m_samplers_dirty.store(false);
+
+	// Recomputed every draw: the loop above skips samplers that did not change, but what is bound can.
+	m_selfread_tex_mask = 0;
+	if (vk::selfread_mode() == vk::selfread_mode_t::check)
+	{
+		for (u32 refs = m_ctx->program.fp_metadata.referenced_textures_mask, i = 0; refs; refs >>= 1, ++i)
+		{
+			if ((refs & 1) && is_selfread_candidate(i))
+			{
+				m_selfread_tex_mask |= (1u << i);
+			}
+		}
+	}
 
 	if (m_ctx->program.fragment_program.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE)
 	{
@@ -682,6 +1054,46 @@ rsx::flags32_t VKGSRender::load_texture_env()
 		ds->texture_barrier(*m_current_command_buffer);
 
 		check_for_cyclic_refs = true;
+	}
+
+	if (rsx::prof::enabled()) [[unlikely]]
+	{
+		// Size the self-reads (rsx_profiler.h selfread_bucket). Counted per draw, unlike the upload
+		// loop above, which skips samplers that did not change.
+		bool any = !!(m_ctx->program.fragment_program.ctrl & RSX_SHADER_CONTROL_EMULATE_DEPTH_COMPARE);
+		if (any) rsx::prof::g_selfread[rsx::prof::selfread_depth]++;
+		for (u32 refs = m_ctx->program.fp_metadata.referenced_textures_mask, i = 0; refs; refs >>= 1, ++i)
+		{
+			if (!(refs & 1) || !m_fs_sampler_descriptors[i] || !m_fs_sampler_descriptors[i]->is_cyclic_reference)
+			{
+				continue;
+			}
+
+			any = true;
+			const auto& tex = REGS(m_ctx)->fragment_textures[i];
+			const auto* desc = static_cast<vk::texture_cache::sampled_image_descriptor*>(m_fs_sampler_descriptors[i].get());
+			const auto* view = desc->image_handle;
+			m_selfread_log_mask |= (1u << i); // logged once the draw clause has begun (end())
+			if (view && view->image()->aspect() != VK_IMAGE_ASPECT_COLOR_BIT)
+			{
+				rsx::prof::g_selfread[rsx::prof::selfread_depth]++;
+			}
+			else if (tex.mag_filter() != rsx::texture_magnify_filter::nearest ||
+				(tex.min_filter() != rsx::texture_minify_filter::nearest && tex.min_filter() != rsx::texture_minify_filter::nearest_nearest &&
+				 tex.min_filter() != rsx::texture_minify_filter::nearest_linear))
+			{
+				rsx::prof::g_selfread[rsx::prof::selfread_color_filtered]++;
+			}
+			else if (tex.format() & CELL_GCM_TEXTURE_UN)
+			{
+				rsx::prof::g_selfread[rsx::prof::selfread_color_exact]++;
+			}
+			else
+			{
+				rsx::prof::g_selfread[rsx::prof::selfread_color_nearest]++;
+			}
+		}
+		if (any) rsx::prof::g_selfread[rsx::prof::selfread_draws]++;
 	}
 
 	if (check_for_cyclic_refs)
@@ -748,7 +1160,7 @@ bool VKGSRender::bind_texture_env()
 			}
 			else
 			{
-				validate_image_layout_for_read_access(*m_current_command_buffer, view, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, sampler_state);
+				validate_image_layout_for_read_access(*m_current_command_buffer, view, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, sampler_state, m_draw_fbo);
 			}
 		}
 
@@ -1052,7 +1464,7 @@ bool VKGSRender::bind_interpreter_texture_env()
 
 		if (primary_view == view)
 		{
-			validate_image_layout_for_read_access(*m_current_command_buffer, view, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, sampler_state);
+			validate_image_layout_for_read_access(*m_current_command_buffer, view, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, sampler_state, m_draw_fbo);
 		}
 
 		const int offsets[] = { 0, 16, 48, 32 };
@@ -1123,6 +1535,11 @@ void VKGSRender::emit_geometry(u32 sub_index)
 	}
 
 	m_ctx->stats.vertex_upload_time += m_profiler.duration();
+
+	// Everything from here on records the draw: queries, vertex env, render pass, state and the
+	// draw call itself. Charged to "Cmdbuf record" so "Vertex/index" is only the input analysis and
+	// the copies, and a profile can tell the two apart.
+	RSX_PROF_SCOPE(cmdbuf);
 
 	// Faults are allowed during vertex upload. Ensure consistent CB state after uploads.
 	// Queries are spawned and closed outside render pass scope for consistency reasons.
@@ -1209,7 +1626,10 @@ void VKGSRender::emit_geometry(u32 sub_index)
 		reload_state = true;
 	});
 
-	if (m_ctx->program.fragment_program.ctrl & RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING)
+	// MaliSX2 reads in rasterization order instead (the pass and pipelines carry the flag), which is
+	// what this barrier stands in for; there it would be a fullscreen draw per target per draw.
+	if ((m_ctx->program.fragment_program.ctrl & RSX_SHADER_CONTROL_PROGRAMMABLE_BLENDING) &&
+		!m_device->get_rasterization_order_color_support())
 	{
 		// Subpass inter-draw dependency for input attachment reads. Preserves open renderpasses.
 		for (u32 i = 0; i < m_ctx->program.fragment_program.mrt_buffers_count; ++i)
@@ -1250,7 +1670,11 @@ void VKGSRender::emit_geometry(u32 sub_index)
 	if (reload_state)
 	{
 		update_draw_state();
-		begin_render_pass();
+
+		// Counted as a write whenever the test is on: the stencil write mask and ops are not
+		// looked at, so a pass is only ever kept from storing when nothing in it can write.
+		const auto* regs = REGS(m_ctx);
+		begin_render_pass((regs->depth_test_enabled() && regs->depth_write_enabled()) || regs->stencil_test_enabled());
 
 		if (m_ctx->cond_render.hw_cond_active && m_device->get_conditional_render_support())
 		{
@@ -1524,6 +1948,9 @@ bool VKGSRender::end_draw()
 		// is the most expensive thing available. Unscoped it read as flat per-draw setup cost.
 		RSX_PROF_SCOPE(wr_barrier);
 
+		// For the write-after-read ordering of elided self-reads (render_target::post_texture_barrier)
+		vk::g_draw_write_channels = vk::selfread_mode() == vk::selfread_mode_t::elide ? get_draw_color_write_channels() : 0xF;
+
 		if (auto ds = std::get<1>(res()->surface_cache.m_bound_depth_stencil))
 		{
 			ds->write_barrier(*m_current_command_buffer);
@@ -1601,6 +2028,15 @@ bool VKGSRender::end_draw()
 
 	auto& draw_call = REGS(m_ctx)->current_draw_clause;
 	draw_call.begin();
+
+	// Profiler only. Needs the clause's current range, which is valid from begin() on.
+	for (u32 mask = std::exchange(m_selfread_log_mask, 0), i = 0; mask; mask >>= 1, ++i)
+	{
+		if ((mask & 1) && m_fs_sampler_descriptors[i])
+		{
+			log_selfread_signature(i, static_cast<vk::texture_cache::sampled_image_descriptor*>(m_fs_sampler_descriptors[i].get())->image_handle);
+		}
+	}
 	do
 	{
 		emit_geometry(sub_index++);
@@ -1624,6 +2060,19 @@ bool VKGSRender::end_draw()
 		// work in the same class as the write barriers rather than bookkeeping.
 		RSX_PROF_SCOPE(rtt_write);
 		res()->surface_cache.on_write(m_ctx->fb.layout.color_write_enabled, m_ctx->fb.layout.zeta_write_enabled);
+	}
+
+	if (vk::selfread_mode() == vk::selfread_mode_t::elide)
+	{
+		// Every draw's writes count against self-read barrier elision (render_target::texture_barrier)
+		const u8 channels = get_draw_color_write_channels();
+		for (auto& rtt : res()->surface_cache.m_bound_render_targets)
+		{
+			if (auto surface = std::get<1>(rtt))
+			{
+				surface->selfread_written |= channels;
+			}
+		}
 	}
 
 	return true;

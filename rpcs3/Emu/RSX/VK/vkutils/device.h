@@ -116,6 +116,17 @@ namespace vk
 			bool extended_dynamic_state = false;
 			bool framebuffer_loops = false;
 			bool memory_budget = false;
+
+			// bmdhacks' MaliSX2 driver (open-source Vulkan for Mali), told apart from Arm's own blob,
+			// whose identity it reports (vendor 0x13B5, ARM_PROPRIETARY, r44p1), by "malisx2" in
+			// driverInfo. Only rules written for Arm's blob need it; it is ARM_MALI everywhere else.
+			bool malisx2 = false;
+			// VK_EXT_rasterization_order_attachment_access, colour reads, used on MaliSX2 only: a draw
+			// that reads its own colour target as an input attachment (programmable blending) sees
+			// every earlier fragment at that pixel without a barrier. On MaliSX2 each in-pass barrier
+			// is a fullscreen draw of its own on arch 9 and later, and this is what ARMSX2 runs there.
+			bool rasterization_order_color = false;
+			bool store_op_none = false;             // VK_EXT_load_store_op_none, used on MaliSX2 only
 			bool shader_stencil_export = false;
 			bool surface_capabilities_2 = false;
 			bool synchronization_2 = false;
@@ -148,6 +159,7 @@ namespace vk
 			bool texture_compression_bc = false;
 			bool portability = false;
 			bool provoking_vertex_last = false;
+			bool provoking_vertex_per_pipeline = false;
 			bool shader_draw_parameters = false;
 			bool shader_denorm_preserve_f32 = false;
 		} optional_features_support;
@@ -342,11 +354,15 @@ namespace vk
 		bool get_surface_capabilities_2_support() const { return pgpu->optional_features_support.surface_capabilities_2; }
 		bool get_debug_utils_support() const;
 		bool get_framebuffer_loops_support() const { return pgpu->optional_features_support.framebuffer_loops; }
+		bool get_malisx2() const { return pgpu->optional_features_support.malisx2; }
+		bool get_rasterization_order_color_support() const { return pgpu->optional_features_support.rasterization_order_color; }
+		bool get_store_op_none_support() const { return pgpu->optional_features_support.store_op_none; }
 		bool get_barycoords_support() const { return pgpu->optional_features_support.barycentric_coords; }
 		bool get_synchronization2_support() const { return pgpu->optional_features_support.synchronization_2; }
 		bool get_extended_device_fault_support() const { return pgpu->optional_features_support.extended_device_fault; }
 		bool get_texture_compression_bc_support() const { return pgpu->optional_features_support.texture_compression_bc; }
 		bool get_provoking_vertex_last_support() const { return pgpu->optional_features_support.provoking_vertex_last; }
+		bool get_provoking_vertex_per_pipeline_support() const { return pgpu->optional_features_support.provoking_vertex_per_pipeline; }
 		bool get_shader_draw_parameters_support() const { return pgpu->optional_features_support.shader_draw_parameters; }
 		bool get_shader_denorm_preserve_f32_support() const { return pgpu->optional_features_support.shader_denorm_preserve_f32; }
 

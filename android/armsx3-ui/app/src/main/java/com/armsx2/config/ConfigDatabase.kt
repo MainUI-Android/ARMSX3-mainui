@@ -258,6 +258,16 @@ object ConfigDatabase {
         "BLES00875" to "Core:\n  PPU Event Wake-Up Delay: 35\n",
         "BLJM60180" to "Core:\n  PPU Event Wake-Up Delay: 35\n",
         "BLUD80019" to "Core:\n  PPU Event Wake-Up Delay: 35\n",
+        // Metal Gear Rising: Revengeance: Accurate SPU DMA on, so an SPU reads each 128-byte line of the
+        // game's SPURS job data whole, never half of an update another core is writing. Set for the
+        // random mid-game freeze one tester hit on an 8 Gen 2 (BLJM60554, 12-08: the job chains stop and
+        // every SPU goes idle); not confirmed to fix it. US and JP discs, EU disc and EU PSN. And (US, JP)
+        // a 10 ms audio buffer, as RPCS3's wiki recommends for this game. It stops the stutter in the
+        // pre-rendered cutscenes; longer buffers bring it back.
+        "BLUS31045" to "Core:\n  Accurate SPU DMA: true\nAudio:\n  Desired Audio Buffer Duration: 10\n",
+        "BLJM60554" to "Core:\n  Accurate SPU DMA: true\nAudio:\n  Desired Audio Buffer Duration: 10\n",
+        "BLES01750" to "Core:\n  Accurate SPU DMA: true\n",
+        "NPEB01228" to "Core:\n  Accurate SPU DMA: true\n",
 
         // Blitz: The League II: SPU MMIO Delay on at 300 us (upstream elad335 #19851, RPCS3 issue
         // #11529), Pause Game During SPU Compilation, and a 3072 MB VRAM allocation limit.
@@ -289,6 +299,24 @@ object ConfigDatabase {
         "NPEB01032" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
         "NPUB90789" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
         "NPEB90434" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        // God of War Collection: a 3072 MB VRAM allocation limit. A player had problems at the 2048 MB
+        // cap phones get, raised it to 4096 and everything ran perfectly, then confirmed 3072 is enough
+        // (12-05). This title only, as with Blitz: the cap exists because video memory is the phone's
+        // RAM. The collection discs (US, EU, EU alt, JP) and its JP PSN release, plus the separate PSN
+        // releases of God of War HD and God of War II HD, which are the same ports.
+        "BCUS98229" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "BCES00791" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "BCES00800" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "BLJM60200" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "NPJA00066" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "NPUA80490" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "NPEA00255" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "NPHA80104" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "NPJA00061" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "NPUA80491" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "NPEA00256" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "NPJA00062" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "NPHA80105" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
         // Sonic Generations: MFC command shuffling at 1, upstream's "Delay Each Odd MFC Command"
         // (elad335, RPCS3 #19873 + #19891: "stable and graphics are good with the MFC option").
         // Without it the RSDX job system stops an SPU with STOP 0 after a while (RPCS3 issue #13072).
@@ -432,6 +460,20 @@ object ConfigDatabase {
         // and its FI was off by a factor of two below 1.0. Both now match the compiled code. "false"
         // outvotes the "true" that test build appended to this title's file, as the last occurrence wins.
         "BLUS30295" to "Core:\n  Pause Game During SPU Compilation: false\n",
+
+        // Hatsune Miku: Project DIVA F 2nd: Accurate SPU DMA on. Off, the yellow cubes on the stage
+        // in the opening song draw with blue patches cut out of their texture, on MaliSX2 and on
+        // Arm's own driver alike; on, they draw whole, with no frame rate cost seen (G720, 12-07,
+        // found by slimpuggamer). Every disc and PSN release, and the demo.
+        "BLES02029" to "Core:\n  Accurate SPU DMA: true\n",
+        "BLUS31431" to "Core:\n  Accurate SPU DMA: true\n",
+        "BLJM61079" to "Core:\n  Accurate SPU DMA: true\n",
+        "BLAS50723" to "Core:\n  Accurate SPU DMA: true\n",
+        "NPEB02013" to "Core:\n  Accurate SPU DMA: true\n",
+        "NPUB31488" to "Core:\n  Accurate SPU DMA: true\n",
+        "NPJB00435" to "Core:\n  Accurate SPU DMA: true\n",
+        "NPHB00706" to "Core:\n  Accurate SPU DMA: true\n",
+        "NPJB90705" to "Core:\n  Accurate SPU DMA: true\n",
     )
 
     /**

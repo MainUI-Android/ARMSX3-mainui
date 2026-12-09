@@ -865,7 +865,13 @@ void VKGSRender::present(vk::frame_context_t *ctx, bool lock_queue)
 		// other users take. Only after the flush above: that can wait on the offloader, and the
 		// offloader on this lock.
 		if (lock_queue) vk::acquire_global_submit_lock();
-		const VkResult present_result = m_swapchain->present(ctx->present_wait_semaphore, ctx->present_image);
+		VkResult present_result;
+		{
+			// Its own bucket: it was charged to whatever method called flip, and on some drivers
+			// the window system holds the RSX thread here until GPU work finishes.
+			RSX_PROF_SCOPE(queue_present);
+			present_result = m_swapchain->present(ctx->present_wait_semaphore, ctx->present_image);
+		}
 		if (lock_queue) vk::release_global_submit_lock();
 
 		switch (VkResult error = present_result)
@@ -989,6 +995,27 @@ void VKGSRender::advance_queued_frames()
 		resources->vertex_cache->purge();
 	}
 	m_current_frame->tag_frame_end();
+
+	// With the RSX Profiler on, every 5 s: the GPU memory this renderer holds by pool. Next to the
+	// process RSS in the Performance Sensor lines, it says whether memory that keeps growing is ours
+	// (these grow too) or the driver's (these stay flat).
+	if (rsx::prof::enabled())
+	{
+		static u64 s_next_vmm_log = 0;
+		if (const u64 now = get_system_time(); now >= s_next_vmm_log)
+		{
+			s_next_vmm_log = now + 5'000'000;
+			constexpr double mb = 1024. * 1024.;
+			rsx_log.notice("[vmm] GPU memory held: surfaces %.0f MB, textures %.0f MB, system %.0f MB, scratch %.0f MB, swapchain %.0f MB; %llu allocations, %llu samplers",
+				vk::vmm_get_application_pool_usage(VMM_ALLOCATION_POOL_SURFACE_CACHE) / mb,
+				vk::vmm_get_application_pool_usage(VMM_ALLOCATION_POOL_TEXTURE_CACHE) / mb,
+				vk::vmm_get_application_pool_usage(VMM_ALLOCATION_POOL_SYSTEM) / mb,
+				vk::vmm_get_application_pool_usage(VMM_ALLOCATION_POOL_SCRATCH) / mb,
+				vk::vmm_get_application_pool_usage(VMM_ALLOCATION_POOL_SWAPCHAIN) / mb,
+				vk::vmm_get_allocation_count(),
+				vk::vmm_get_application_pool_usage(VMM_ALLOCATION_POOL_SAMPLER));
+		}
+	}
 
 	// Throttle here rather than by accident.
 	//
@@ -2016,6 +2043,32 @@ bool VKGSRender::present_frame(const rsx::display_flip_info_t& info)
 	if (info.emu_flip)
 	{
 		RSX(m_ctx)->display_ctrl().evaluate_cpu_usage_reduction_limits();
+	}
+
+	// Send the frame's rendering to the GPU before the swapchain image is acquired.
+	//
+	// The submit that carries the present copy waits on the acquire semaphore, and a semaphore wait
+	// holds every command of its submit at the stages it names, not just the ones that touch the
+	// swapchain image. Nothing flushed this title's frame earlier, so all of its draws went out in
+	// that one submit and waited for the display to give an image back. On MaliSX2's job manager
+	// (arch 7 and 9) a wait that includes the transfer stage holds both the vertex/tiler and the
+	// fragment jobs (malisx2 src/vk/mali_jm_queue.c), so the GPU could not start a frame before the
+	// display released an image and frames stopped overlapping: Pinball on a G57 spent 14 ms of each
+	// flip blocked and ran at 39 fps where the system driver ran at 60. Submitted here, the draws run
+	// while we acquire, and only the present copy waits. One extra submit a frame.
+	//
+	// MaliSX2 only until it is measured elsewhere. ARMSX3_SPLIT_PRESENT=1 turns it on for every
+	// driver, =0 turns it off.
+	static const int s_split_present = []
+	{
+		const char* env = std::getenv("ARMSX3_SPLIT_PRESENT");
+		return env && (env[0] == '0' || env[0] == '1') ? env[0] - '0' : -1;
+	}();
+
+	if ((s_split_present == 1 || (s_split_present == -1 && m_device->get_malisx2())) &&
+		!m_swapchain->is_headless() && !m_swapchain->is_offscreen())
+	{
+		flush_command_queue();
 	}
 
 	// Prepare surface for new frame. Set no timeout here so that we wait for the next image if need be

@@ -64,7 +64,8 @@ namespace rsx::prof
 		cmdbuf,           // Command buffer recording
 		submit,           // Queue submission
 		fence_wait,       // Waiting on fences and events, including readback sync
-		present_wait,     // Swapchain acquire and present
+		present_wait,     // Swapchain acquire
+		queue_present,    // vkQueuePresentKHR: Android's window system can block here on GPU work
 		page_protect,     // mprotect for guest write tracking, including its TLB maintenance
 		zcull,            // ZCULL occlusion report update
 		local_task,       // Backend local task queue drained from the FIFO loop
@@ -486,7 +487,38 @@ namespace rsx::prof
 	// tiler, so the distribution decides what is worth batching or deferring.
 	inline constexpr u32 rp_site_count = 20;
 	extern u64 g_rp_sites[rp_site_count];
+	// Texture binds that would have ended the pass for a layout change and did not (MaliSX2)
+	extern u64 g_rp_sites_saved;
+	extern u64 g_vertex_bytes;           // vertex data copied into the attribute ring (VK)
+	extern u64 g_index_bytes;            // index data written into the index ring (VK)
 	extern const char* g_rp_site_names[rp_site_count];
+
+	// Draws that sample a render target that is still bound (a self-read), and what kind of read
+	// it is. Sizes the in-tile read work for tiled GPUs (MaliSX2): only a read of the pixel being
+	// written can stay in the tile, and unnormalized + nearest is the shape that can be proven so.
+	enum selfread_bucket : u32
+	{
+		selfread_draws,         // draws with at least one self-read
+		selfread_color_exact,   // colour, unnormalized coords, nearest filtering
+		selfread_color_nearest, // colour, normalized coords, nearest filtering
+		selfread_color_filtered,// colour, linear filtering
+		selfread_depth,         // depth/stencil target sampled
+		selfread_barrier_color, // texture_barrier issued on a colour target
+		selfread_barrier_depth, // texture_barrier issued on a depth target
+		selfread_barrier_skip,  // texture_barrier skipped (back-to-back read-only depth)
+		selfread_post_barrier,  // post_texture_barrier issued (write after the read)
+		selfread_barrier_elided,// colour texture_barrier left out: the channels read were not written since the last
+		selfread_kept_read_kind,   // kept: not a nearest 1:1 single-sample read of the whole target
+		selfread_kept_layout,      // kept: the target left the feedback layout since the last barrier
+		selfread_kept_new_pass,    // kept: a different pass instance from the one after the last barrier
+		selfread_kept_written,     // kept: an earlier draw or clear wrote a channel the shader reads
+		selfread_kept_draw_writes, // kept: this draw itself writes a channel the shader reads
+		selfread_post_barrier_elided, // post barrier left out: the draw writes none of the channels read (MaliSX2)
+		selfread_post_barrier_owed,   // a left-out post barrier issued later, before a write to a read channel
+		selfread_bucket_count
+	};
+	extern u64 g_selfread[selfread_bucket_count];
+	extern const char* g_selfread_names[selfread_bucket_count];
 
 	/**
 	 * Render pass teardowns attributed by return address.

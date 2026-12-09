@@ -659,26 +659,37 @@ namespace rsx::prof
 	u64 g_access_violations = 0;
 	std::atomic<u64> g_access_violation_tsc{0};
 	u64 g_rp_sites[rp_site_count] = {};
+	u64 g_rp_sites_saved = 0;
+	u64 g_vertex_bytes = 0;
+	u64 g_index_bytes = 0;
 	const char* g_rp_site_names[rp_site_count] = {
-		"Draw:1044",
-		"Draw:1093",
-		"QueryPool:217",
-		"Compute:146",
-		"Texture:60",
-		"Texture:225",
-		"Texture:352",
-		"Texture:494",
-		"Texture:534",
-		"Texture:921",
-		"Barrier:img",
-		"Barrier:buf",
-		"Barrier:mem",
-		"Barrier:inout",
-		"TexCache:87",
-		"TexCache:1227",
-		"ImgHelper:43",
-		"GSR:2811",
-		"Barrier:xition",
+		"query begin",       // VKDraw, strict query scopes
+		"pass mismatch",     // VKDraw, next draw needs a different pass
+		"query pool",        // VKQueryPool
+		"compute",           // VKCompute
+		"image->buffer",     // VKTexture copy_image_to_buffer
+		"buffer->image",     // VKTexture copy_buffer_to_image
+		"typeless copy",     // VKTexture copy_image_typeless
+		"image copy",        // VKTexture copy_image
+		"scaled copy",       // VKTexture copy_scaled_image
+		"upload",            // VKTexture prepare_for_transfer
+		"image barrier",     // barriers.cpp insert_image_memory_barrier
+		"buffer barrier",    // barriers.cpp insert_buffer_memory_barrier
+		"memory barrier",    // barriers.cpp insert_global_memory_barrier
+		"self-read barrier", // barriers.cpp insert_texture_barrier
+		"DMA readback",      // VKTextureCache dma_transfer
+		"cache upload",      // VKTextureCache upload
+		"layout change",     // image_helpers change_image_layout
+		"query end",         // VKGSRender, strict query scopes
+		"unused 18",
+		"unused 19",
+	};
+	u64 g_selfread[selfread_bucket_count] = {};
+	const char* g_selfread_names[selfread_bucket_count] = {
+		"draws", "colour exact", "colour nearest", "colour filtered", "depth",
+		"barrier colour", "barrier depth", "barrier skipped", "post barrier", "barrier elided",
+		"kept: read kind", "kept: layout", "kept: new pass", "kept: written before", "kept: draw writes it",
+		"post barrier elided", "post barrier owed",
 	};
 	u64 g_flush_sites[flush_site_count] = {};
 	const char* g_flush_site_names[flush_site_count] = {
@@ -777,6 +788,7 @@ namespace rsx::prof
 		case bucket::submit: return "Submit";
 		case bucket::fence_wait: return "Fence wait";
 		case bucket::present_wait: return "Present wait";
+		case bucket::queue_present: return "Queue present";
 		case bucket::page_protect: return "Page protect";
 		case bucket::zcull: return "ZCULL update";
 		case bucket::local_task: return "Local task";
@@ -2204,6 +2216,28 @@ namespace rsx::prof
 						g_rp_site_names[i], static_cast<double>(g_rp_sites[i]) / frames);
 				}
 				fmt::append(report, "\n\trp closes/frame %s", sites.empty() ? "none" : sites);
+				if (g_rp_sites_saved)
+				{
+					fmt::append(report, "\n\trp closes saved %.1f/frame (texture binds with no layout change)",
+						static_cast<double>(g_rp_sites_saved) / frames);
+				}
+				if (g_vertex_bytes || g_index_bytes)
+				{
+					fmt::append(report, "\n\tvertex copies  %.2f MB/frame vertex, %.2f MB/frame index",
+						static_cast<double>(g_vertex_bytes) / frames / 1048576.,
+						static_cast<double>(g_index_bytes) / frames / 1048576.);
+				}
+			}
+
+			{
+				std::string reads;
+				for (u32 i = 0; i < selfread_bucket_count; i++)
+				{
+					if (!g_selfread[i]) continue;
+					fmt::append(reads, "%s%s %.1f", reads.empty() ? "" : ", ",
+						g_selfread_names[i], static_cast<double>(g_selfread[i]) / frames);
+				}
+				fmt::append(report, "\n\tself-reads/frame %s", reads.empty() ? "none" : reads);
 			}
 
 			fmt::append(report, "\n\tdrains/frame    %s", drains.empty() ? "none" : drains);
@@ -2484,6 +2518,10 @@ namespace rsx::prof
 		g_mprotect_bytes = 0;
 		g_access_violations = 0;
 		for (auto& c : g_rp_sites) c = 0;
+		g_rp_sites_saved = 0;
+		g_vertex_bytes = 0;
+		g_index_bytes = 0;
+		for (auto& c : g_selfread) c = 0;
 		for (auto& c : g_pass_draws) c = 0;
 		for (auto& c : g_pass_vertices) c = 0;
 		for (auto& c : g_pass_barriers) c = 0;

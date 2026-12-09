@@ -37,6 +37,26 @@ namespace vk
 	void end_renderpass(const vk::command_buffer& cmd);
 	bool is_renderpass_open(const vk::command_buffer& cmd);
 
+	// The serial of the pass instance open on cmd (0 if none); began_cleared says whether it started by
+	// clearing attachments.
+	u64 get_open_renderpass_serial(const vk::command_buffer& cmd, bool& began_cleared);
+	// The serial the next pass instance to begin will get
+	u64 get_next_renderpass_serial();
+
+	// Deferred default clears of new render targets (VKRenderTargets.cpp, render_target::clear_pending)
+	bool has_pending_clears();
+	void do_pending_clears(const vk::command_buffer& cmd);
+
+	// MaliSX2: begins `pass` with depth/stencil not written back at its end. Only for a pass whose draws
+	// write no depth or stencil: a draw or clear that does ends it first (renderpass_skips_depth_store).
+	void begin_renderpass_no_depth_store(VkDevice dev, const vk::command_buffer& cmd, u64 renderpass_key, VkRenderPass pass, VkFramebuffer target,
+		const coordu& framebuffer_region);
+	bool renderpass_skips_depth_store(const vk::command_buffer& cmd);
+	bool renderpass_key_has_depth(u64 renderpass_key);
+
+	// The framebuffer of the pass open on this command buffer, VK_NULL_HANDLE when none is open
+	VkFramebuffer get_open_renderpass_framebuffer(const vk::command_buffer& cmd);
+
 	using renderpass_op_callback_t = std::function<void(const vk::command_buffer&, VkRenderPass, VkFramebuffer)>;
 	void renderpass_op(const vk::command_buffer& cmd, const renderpass_op_callback_t& op);
 }

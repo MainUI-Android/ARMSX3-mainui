@@ -11,6 +11,8 @@
 #include "vkutils/image.h"
 #include "vkutils/scratch.h"
 
+struct RSXFragmentProgram;
+
 namespace vk
 {
 	namespace surface_cache_utils
@@ -67,6 +69,25 @@ namespace vk
 		}
 	};
 
+	// Set by the renderer around a fragment texture lookup, for render_target::texture_barrier: which
+	// texture unit of which fragment program is about to read the surface, and how.
+	struct selfread_hint_t
+	{
+		const RSXFragmentProgram* program = nullptr;
+		u32 unit = 0;
+		rsx::texture_channel_remap_t remap{};
+		u16 width = 0;
+		u16 height = 0;
+		u8 draw_write = 0xF;   // channels (VK_COLOR_COMPONENT_*) the draw itself can write, over all its targets
+		bool alpha_kill = false;
+	};
+	extern const selfread_hint_t* g_selfread_hint;
+	class render_target;
+	// Takes a target's deferred default clear for a pass that clears it on load; false if none
+	bool take_pending_clear(render_target* surface);
+	// The colour channels the draw being set up writes (VKGSRender::end_draw), 0xF when unknown
+	extern u8 g_draw_write_channels;
+
 	struct drawable_surface_t : public viewable_image
 	{
 		using viewable_image::viewable_image;
@@ -110,6 +131,34 @@ namespace vk
 		u64 spill_request_tag = 0;      // timestamp when spilling was requested
 		bool is_bound = false;          // set when the surface is bound for rendering
 
+		// MaliSX2: a new target's default clear, deferred to LOAD_OP_CLEAR at the start of the pass
+		// that first draws to it. vkCmdClearColorImage is a whole fragment pass of its own on that
+		// driver; a clear on load costs nothing. Any other use first does the clear the old way.
+		bool clear_pending = false;
+		void do_pending_clear(vk::command_buffer& cmd);
+		void clear_to_default(vk::command_buffer& cmd) { clear_memory(cmd, this); }
+		~render_target();
+
+		// Self-read barrier elision (texture_barrier). Channels (VK_COLOR_COMPONENT_*) drawn since the last
+		// texture barrier, and the pass instance that began after it; elision holds only inside that one.
+		u8 selfread_written = 0xF;
+		u64 selfread_pass_serial = 0;
+		// Channels this target's self-reads read in pass instance selfread_read_serial (MaliSX2).
+		// A write to one of them later in that pass must wait for the reads (write-after-read).
+		u8 selfread_read_channels = 0;
+		u64 selfread_read_serial = 0;
+		u8 selfread_last_channels = 0xF;
+		void note_selfread(u64 serial, u8 channels)
+		{
+			if (serial != selfread_read_serial)
+			{
+				selfread_read_serial = serial;
+				selfread_read_channels = 0;
+			}
+			selfread_read_channels |= channels;
+		}
+		bool selfread_reads_unordered_with_this_write(vk::command_buffer& cmd) const;
+
 		using drawable_surface_t::drawable_surface_t;
 
 		vk::viewable_image* get_surface(rsx::surface_access access_type) override;
@@ -125,6 +174,7 @@ namespace vk
 
 		// Synchronization
 		void texture_barrier(vk::command_buffer& cmd);
+		bool can_elide_selfread_barrier(vk::command_buffer& cmd, VkImageLayout optimal_layout);
 		void post_texture_barrier(vk::command_buffer& cmd);
 		void memory_barrier(vk::command_buffer& cmd, rsx::surface_access access);
 		void read_barrier(vk::command_buffer& cmd) { memory_barrier(cmd, rsx::surface_access::shader_read); }

@@ -203,17 +203,17 @@ void compressed_serialization_file_handler::initialize(utils::serial& ar)
 			return;
 		}
 
-		z_stream& m_zs = m_stream->m_zs;
-#ifndef _MSC_VER
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wold-style-cast"
-#endif
 		if (m_read_inited)
 		{
 			finalize(ar);
 		}
 
+		z_stream& m_zs = m_stream->m_zs;
 		m_zs = {};
+#ifndef _MSC_VER
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wold-style-cast"
+#endif
 #ifdef __APPLE__
 		// Only the JIT object cache sets expect_little_data; level 6 takes about a ninth of level 9's CPU for files 0.3 % larger.
 		ensure(deflateInit2(&m_zs, ar.expect_little_data() ? 6 : 8, Z_DEFLATED, 16 + 15, 9, Z_DEFAULT_STRATEGY) == Z_OK);
@@ -250,11 +250,14 @@ void compressed_serialization_file_handler::initialize(utils::serial& ar)
 		m_zs.avail_out = 0;
 		m_zs.next_in = nullptr;
 		m_zs.next_out = nullptr;
-	#ifndef _MSC_VER
-	#pragma GCC diagnostic push
-	#pragma GCC diagnostic ignored "-Wold-style-cast"
-	#endif
+#ifndef _MSC_VER
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wold-style-cast"
+#endif
 		ensure(inflateInit2(&m_zs, 16 + 15) == Z_OK);
+#ifndef _MSC_VER
+#pragma GCC diagnostic pop
+#endif
 		m_read_inited = true;
 		m_errored = false;
 	}
@@ -581,7 +584,7 @@ void compressed_serialization_file_handler::finalize(utils::serial& ar)
 	}
 
 	auto& stream = *m_stream;
-	z_stream& m_zs = m_stream->m_zs;
+	z_stream& m_zs = stream.m_zs;
 
 	if (m_read_inited)
 	{
@@ -797,9 +800,6 @@ usz compressed_serialization_file_handler::get_size(const utils::serial& ar, usz
 struct compressed_zstd_stream_data
 {
 	ZSTD_DCtx* m_zd{};
-#if !defined(__APPLE__) && !defined(__ANDROID__)
-	ZSTD_DStream* m_zs{};
-#endif
 	lf_queue<std::vector<u8>> m_queued_data_to_process;
 	lf_queue<std::vector<u8>> m_queued_data_to_write;
 #if defined(__APPLE__) || defined(__ANDROID__)
@@ -861,9 +861,6 @@ void compressed_zstd_serialization_file_handler::initialize(utils::serial& ar)
 
 		auto& m_zd = m_stream->m_zd;
 		m_zd = ZSTD_createDCtx();
-#if !defined(__APPLE__) && !defined(__ANDROID__)
-		m_stream->m_zs = ZSTD_createDStream();
-#endif
 		m_read_inited = true;
 		m_errored = false;
 	}
@@ -1043,7 +1040,7 @@ usz compressed_zstd_serialization_file_handler::read_at(utils::serial& ar, usz r
 
 	initialize(ar);
 
-	auto& m_zd = m_stream->m_zd;
+	ZSTD_DCtx* m_zd = m_stream->m_zd;
 
 	const usz total_to_read = size;
 	usz read_size = 0;
@@ -1161,18 +1158,11 @@ void compressed_zstd_serialization_file_handler::finalize(utils::serial& ar)
 		return;
 	}
 
-	auto& m_zd = m_stream->m_zd;
-
 	if (m_read_inited)
 	{
 		//ZSTD_decompressEnd(m_stream->m_zd);
-#if defined(__APPLE__) || defined(__ANDROID__)
-		// The free returns 0 on success; m_zd is the struct's member, so the destructor then frees nothing.
-		ZSTD_freeDCtx(m_zd);
-		m_zd = nullptr;
-#else
-		ensure(ZSTD_freeDCtx(m_zd));
-#endif
+		ensure(ZSTD_freeDCtx(m_stream->m_zd) == 0);
+		m_stream->m_zd = nullptr;
 		m_read_inited = false;
 		return;
 	}
