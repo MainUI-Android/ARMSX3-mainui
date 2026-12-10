@@ -97,6 +97,7 @@ import com.armsx2.ui.common.StatusChip
 import com.armsx2.ui.theme.Success
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -1420,30 +1421,35 @@ private fun GraphicsPaneRest(settings: com.armsx2.config.Settings, viewModel: Em
             viewModel.updateSettings { it.copy(ps3 = it.ps3.copy(gpuTurbo = v)) }
             runCatching { com.armsx3.core.ARMSX3.instance.setGpuTurbo(v) }
         }
-    // Overlay artwork, switchable from in-game — trying bezels means seeing them ON the game, and
-    // having to leave for All Settings each time made that unusable. Import still lives in the
-    // settings tab (it opens a file picker); this is the picker for what is already imported.
+    // Overlay artwork, all of it from in-game: trying bezels means seeing them ON the game, so
+    // picking, getting more (libretro's list, files, a folder) and the opacity are all here rather
+    // than in All Settings. The in-game XMB shows the same rows as items.
     run {
-        val overlayCtx = androidx.compose.ui.platform.LocalContext.current
-        val entries = remember { com.armsx2.OverlayRepo.list(overlayCtx) }
-        // Shown even with nothing imported. Hiding it when the list was empty is why this looked
-        // absent from the in-game menu entirely — with no overlays there was no row to find, and
-        // no hint that the feature existed or where to add one.
+        val get = com.armsx2.ui.common.rememberOverlayGet()
+        val entries = remember(get.refresh.intValue) { get.entries() }
+        // Shown even with nothing imported, so the way to get one is always in sight.
         HorizontalOptions(
             title = str("renderer.overlayArt.label"),
             options = listOf("" to str("renderer.overlayArt.none")) +
                 entries.map { it.imagePath to it.name },
-            selected = com.armsx2.OverlayRepo.activePath.value,
-            onSelect = { com.armsx2.OverlayRepo.setActive(it) },
+            selected = settings.overlayArt,
+            onSelect = { path -> viewModel.updateSettings { it.copy(overlayArt = path) } },
         )
-        if (entries.isEmpty()) {
-            Text(
-                str("renderer.overlayArt.emptyHint"),
-                color = Color(0xFF9AA0A6),
-                fontSize = 12.sp,
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+        if (settings.overlayArt.isNotBlank()) {
+            com.armsx2.ui.settings.IntSliderRow(
+                label = str("renderer.overlayArt.opacity"),
+                value = settings.overlayOpacity.coerceIn(5, 100),
+                min = 5,
+                max = 100,
+                valueFormatter = { "$it%" },
+                onReset = { viewModel.updateSettings { it.copy(overlayOpacity = 100) } },
+                onChange = { v -> viewModel.updateSettings { it.copy(overlayOpacity = v) } },
+                notDefault = settings.overlayOpacity != 100,
             )
         }
+        val xmb = com.armsx2.ui.xmb.LocalXmbCollector.current
+        if (xmb != null) com.armsx2.ui.common.XmbOverlayGetItems(get, xmb)
+        else SectionCard(str("renderer.overlayArt.get")) { com.armsx2.ui.settings.OverlayGetRows(get) }
     }
     // Removed: PS2 GS blending accuracy. The RSX has no such setting.
         // Removed: PS2 per-primitive texture filtering. RPCS3's knob is Anisotropic Filtering.
@@ -1819,6 +1825,10 @@ private fun OptionsPane(state: EmulationMenuUiState, viewModel: EmulationMenuVie
     // come out as tofu boxes on device, while "▣" is used by the BIOS/onboarding screens.
     if (!xmb) CompactAction(str("core.settings.title"), "▣", Modifier.fillMaxWidth(), viewModel::openCoreSettings)
     Spacer(Modifier.height(6.dp))
+    if (!xmb) {
+        VoiceChatSection(state, viewModel)
+        Spacer(Modifier.height(6.dp))
+    }
     // In-game access to the manager screens. Memory cards and PNACH are gone
     // (no PS3 equivalent); patches now have their own per-game list above.
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1885,6 +1895,68 @@ private fun OptionsPane(state: EmulationMenuUiState, viewModel: EmulationMenuVie
     // read when the game boots; the core keeps a change to them for the next boot (issue #228).
     Spacer(Modifier.height(6.dp))
     CompactAction(str("backend.applyRestart"), "↻", Modifier.fillMaxWidth(), MainActivityRuntime::restart)
+}
+
+/**
+ * In-game voice chat (upstream #19883): switching it on, our voice's volume, muting our microphone,
+ * and muting each other player. Upstream has this as a page of its RSX home menu, which this app
+ * does not show. The players and the microphone's state are read from the core while it is on screen.
+ */
+@Composable
+private fun VoiceChatSection(state: EmulationMenuUiState, viewModel: EmulationMenuViewModel) {
+    val settings = state.settings
+    val enabled = settings.ps3.voiceChatEnabled
+    var members by remember { mutableStateOf(emptyList<Pair<String, Boolean>>()) }
+    var micMuted by remember { mutableStateOf(false) }
+    LaunchedEffect(enabled) {
+        while (enabled) {
+            members = withContext(Dispatchers.IO) { com.armsx3.Rpcs3Bridge.voiceChatMembers() }
+            micMuted = withContext(Dispatchers.IO) { com.armsx3.Rpcs3Bridge.voiceChatMicMuted() }
+            delay(1000)
+        }
+    }
+    SectionCard(str("voiceChat.title")) {
+        MenuSwitchRow(str("net.voiceChat.label"), enabled, description = str("net.voiceChat.description")) {
+            viewModel.updateSettings { current -> current.copy(ps3 = current.ps3.copy(voiceChatEnabled = it)) }
+        }
+        if (enabled) {
+            com.armsx2.ui.settings.IntSliderRow(
+                label = str("net.voiceChat.micVolume.label"),
+                value = settings.ps3.voiceChatMicVolume.coerceIn(0, 200),
+                min = 0,
+                max = 200,
+                valueFormatter = { "$it%" },
+                onChange = { v -> viewModel.updateSettings { current -> current.copy(ps3 = current.ps3.copy(voiceChatMicVolume = v)) } },
+            )
+            MenuSwitchRow(str("voiceChat.muteMic"), micMuted) {
+                micMuted = com.armsx3.Rpcs3Bridge.voiceChatToggleMic()
+            }
+            if (members.isEmpty()) {
+                if (com.armsx2.ui.xmb.LocalXmbCollector.current == null) {
+                    Text(
+                        str("voiceChat.noPlayers"),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(vertical = 6.dp),
+                    )
+                }
+            }
+            members.forEach { (npid, muted) ->
+                MenuSwitchRow(str("voiceChat.mutePlayer").replace("%s", npid), muted) { on ->
+                    com.armsx3.Rpcs3Bridge.voiceChatSetMemberMuted(npid, on)
+                    members = members.map { if (it.first == npid) npid to on else it }
+                }
+            }
+        }
+    }
+}
+
+/** The voice chat section for the in-game XMB, as XmbPauseTab does for the pause menu's tabs. */
+@Composable
+internal fun XmbVoiceChatPane() {
+    val viewModel: EmulationMenuViewModel = viewModel()
+    LaunchedEffect(Unit) { viewModel.load(null) }
+    VoiceChatSection(viewModel.state.value, viewModel)
 }
 
 @Composable

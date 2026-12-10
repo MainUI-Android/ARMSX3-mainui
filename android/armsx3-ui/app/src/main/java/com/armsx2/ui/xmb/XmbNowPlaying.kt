@@ -227,12 +227,24 @@ internal fun XmbNowPlaying(close: () -> Unit) {
         val u = if (landscape) minOf(maxWidth.value / 1232f, maxHeight.value / 620f) else maxWidth.value / 860f
         fun d(v: Float): Dp = (v * u).dp
 
+        // Black behind the 3D visualizers: their surface takes a moment to show its first frame, and
+        // until then the backdrop (the month's colour, as Lines has) showed through as a flash
+        val threeD = when (kind) {
+            XmbVisualizerKind.Valley -> valleyReady
+            XmbVisualizerKind.Gaia -> gaiaReady
+            XmbVisualizerKind.DeepSpace, XmbVisualizerKind.SolarSystem -> true
+            else -> false
+        }
+        if (visualizerOnly && threeD) Box(Modifier.fillMaxSize().background(Color.Black))
         if (visualizerOnly && kind == XmbVisualizerKind.Waves) {
             XmbWavesVisualizer(levels, positionMs = { clock.now() }, playing = { !paused && clock.playing }, modifier = Modifier.fillMaxSize())
         } else if (visualizerOnly && kind == XmbVisualizerKind.Valley && valleyReady) {
             XmbValleyVisualizer(levels, positionMs = { clock.now() }, playing = { !paused && clock.playing }, modifier = Modifier.fillMaxSize())
         } else if (visualizerOnly && kind == XmbVisualizerKind.Gaia && gaiaReady) {
             XmbGaiaVisualizer(modifier = Modifier.fillMaxSize())
+        } else if (visualizerOnly && (kind == XmbVisualizerKind.DeepSpace || kind == XmbVisualizerKind.SolarSystem)) {
+            XmbDeepSpaceVisualizer(kind.id, levels, positionMs = { clock.now() }, playing = { !paused && clock.playing }, modifier = Modifier.fillMaxSize())
+            XmbDeepSpaceCaption(font, u, Modifier.align(Alignment.TopStart).padding(start = d(28f), top = d(56f)))
         } else {
             XmbVisualizerView(
                 levels = levels,
@@ -364,6 +376,7 @@ internal fun XmbNowPlaying(close: () -> Unit) {
                             when {
                                 !across && !upDown -> if (nameUp) visualizerOnly = false else kindChanged++
                                 kind == XmbVisualizerKind.Gaia -> XmbGaiaPresets.flick()
+                                kind == XmbVisualizerKind.DeepSpace || kind == XmbVisualizerKind.SolarSystem -> XmbDeepSpacePresets.flick(if ((if (across) dx else dy) > 0) -1 else 1)
                                 kind == XmbVisualizerKind.Valley && across -> XmbValleyPresets.flick(if (dx < 0) -1 else 1, 0)
                                 kind == XmbVisualizerKind.Valley -> XmbValleyPresets.flick(0, if (dy < 0) -1 else 1)
                             }

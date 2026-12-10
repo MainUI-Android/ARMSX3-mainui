@@ -237,6 +237,20 @@ def components():
         c("Echoes of the Past", "CC0-1.0",
           notice="The avatar picker's music, by isaiah658. "
                  "https://opengameart.org/content/echoes-of-the-past"),
+
+        # Deep Space and Solar System visualizer data, shrunk by android/tools/deepspace_assets.py
+        c("Solar System Scope planet maps", "CC-BY-4.0",
+          notice="The Solar System visualizer's planet, Moon and Sun surfaces, resized. "
+                 "Solar System Scope, based on NASA mission data. https://www.solarsystemscope.com/textures/ "
+                 "License: https://creativecommons.org/licenses/by/4.0/"),
+        c("Planck cosmic microwave background map", "CC-BY-4.0",
+          notice="The Deep Space visualizer's microwave sky: ESA and the Planck Collaboration (SMICA map), resized. "
+                 "License: https://creativecommons.org/licenses/by/4.0/"),
+        c("HYG star database", "CC-BY-SA-4.0",
+          notice="Star positions, brightness and colour for the Deep Space and Solar System visualizers, "
+                 "from HYG v4.0 by David Nash (astronexus): the night sky, and every star within 62 parsecs, repacked. "
+                 "https://github.com/astronexus/HYG-Database "
+                 "License: https://creativecommons.org/licenses/by-sa/4.0/"),
     ]
 
 
