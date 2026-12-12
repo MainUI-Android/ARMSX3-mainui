@@ -7,6 +7,7 @@
 #include "Emu/Io/usio_config.h"
 #include "Emu/IdManager.h"
 #include "Emu/system_config.h"
+#include "Emu/System.h"
 
 LOG_CHANNEL(usio_log, "USIO");
 
@@ -316,6 +317,15 @@ void usb_device_usio::translate_input_taiko()
 	std::memcpy(response.data() + 16, &m_io_status[0].coin_counter, sizeof(u16));
 }
 
+// Arcade: a second controller is driving pad slot 2 during a two-gun Namco game.
+bool arcade_second_gun_controller(pad_thread* handler)
+{
+	if (!handler || g_cfg.io.usio_mode != usio_handler_mode::shooter_games || Emu.GetTitleID() == "RZST00000")
+		return false;
+	const auto& pads = handler->GetPads();
+	return pads.size() > 1 && pads[1] && pads[1]->is_connected() && !pads[1]->is_copilot();
+}
+
 void usb_device_usio::translate_input_tekken()
 {
 	std::lock_guard lock(pad::g_pad_mutex);
@@ -341,7 +351,19 @@ void usb_device_usio::translate_input_tekken()
 		const usz io_index = player / 2;
 		auto& status = m_io_status[io_index];
 		auto& input = digital_input[io_index];
-		const auto& cfg = ::at32(g_cfg_usio.players, player);
+
+		// Arcade (from cAmSX3 by Psy3d): which pad slot feeds this USIO player. The desktop setups for the Namco gun games
+		// (Dark Escape, Deadstorm, Sailor Zombie, Razing Storm) put the one physical pad into pad slots
+		// 3 AND 4 and leave slots 1 and 2 empty. Android feeds the controller (or the touch overlay)
+		// into pad slot 1, so in Shooter Games mode USIO players 3 and 4 both read pad slot 1 (usio.yml
+		// gives them different sticks/triggers) and players 1 and 2 read nothing. Fighting stays 1:1.
+		// With a second controller in pad slot 2, player 2's gun (USIO player 4) reads it instead,
+		// with player 1's gun layout, so each player has a controller of their own. Razing Storm keeps
+		// slot 1: its USIO player 4 is player 1's pedal, not a second gun.
+		const bool shooter = g_cfg.io.usio_mode == usio_handler_mode::shooter_games;
+		const bool second_gun = shooter && player == 3 && arcade_second_gun_controller(handler);
+		const usz pad_number = !shooter ? player : second_gun ? usz{1} : (player >= 2 ? usz{0} : umax);
+		const auto& cfg = ::at32(g_cfg_usio.players, second_gun ? usz{2} : player);
 
 		const auto input_callback = [&](const auto& value, bool& /*abort*/)
 			{
@@ -446,7 +468,11 @@ void usb_device_usio::translate_input_tekken()
 			std::memcpy(response.data() - io_index * 0x80 + 0x100 + 48, &status.wheel_rotation, sizeof(s8));
 		};
 
-		if (const auto& pad = ::at32(handler->GetPads(), player); pad->is_connected() && !pad->is_copilot())
+		if (pad_number == umax)
+		{
+			// Nothing plugged into this slot (idle gun).
+		}
+		else if (const auto& pad = ::at32(handler->GetPads(), pad_number); pad->is_connected() && !pad->is_copilot())
 		{
 			cfg->handle_input(pad, false, input_callback);
 
@@ -513,6 +539,7 @@ void usb_device_usio::translate_input_tekken()
 	std::memcpy(response.data(), &digital_input_lm, sizeof(u16));
 
 	response[2] = 0b00010000; // DIP switches, 8 in total
+
 }
 
 void usb_device_usio::emulate_card_reader(std::vector<u8>& buf, u16 reg)
@@ -832,8 +859,14 @@ void usb_device_usio::interrupt_transfer(u32 buf_size, u8* buf, u32 endpoint, Us
 	}
 	case usio_endpoint::response_in:
 	{
-		const u32 size = std::min(buf_size, static_cast<u32>(response.size() - response_seek));
-		memcpy(buf, response.data() + response_seek, size);
+		// Arcade (from cAmSX3 by Psy3d): response_seek is a function static, so it outlives the device and carries the
+		// last session's offset into a new boot whose response is still empty. Unchecked, the
+		// subtraction wrapped and memcpy read from response.data() (null) + seek: a SIGSEGV on
+		// the game's first board read (seen booting Dark Escape on Android, 2026-12-05).
+		const u32 avail = response_seek < response.size() ? static_cast<u32>(response.size() - response_seek) : 0;
+		const u32 size = std::min(buf_size, avail);
+		if (size)
+			memcpy(buf, response.data() + response_seek, size);
 		response_seek += size;
 		transfer->expected_count = size;
 		break;
