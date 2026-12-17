@@ -36,8 +36,8 @@ android {
         // agree -- an APK that installs below its core's target is a dlopen failure at boot.
         minSdk = (project.findProperty("armsx3.minSdk") as String?)?.toInt() ?: 33
         targetSdk = 37
-        versionCode = System.getenv("MAINUI_VERSION_CODE")?.toIntOrNull() ?: 125
-        versionName = System.getenv("MAINUI_VERSION_NAME") ?: "1.8.2"
+        versionCode = System.getenv("MAINUI_VERSION_CODE")?.toIntOrNull() ?: 129
+        versionName = System.getenv("MAINUI_VERSION_NAME") ?: "1.9.3"
 
         // ARMSX2's UI reads these. STORAGE_ALL_FILES gates the all-files storage path in
         // onboarding; IN_APP_UPDATER gates the in-app GitHub-release updater.
@@ -52,6 +52,12 @@ android {
         // (MainUI-Android build: off, MainUI updates it from MainUI-Android's releases.)
         buildConfigField("boolean", "IN_APP_UPDATER", "false")
         buildConfigField("boolean", "FRAME_GENERATION", "true")
+
+        // Whether this APK's core was compiled -march=armv8.2-a+dotprod+fp16 (the a11/a13/a15
+        // builds). build-variants.sh passes it; anything built without it (a plain gradle build, the
+        // play bundle) reads false, so the "needs the legacy build" screen never shows by accident.
+        buildConfigField("boolean", "NEEDS_DOTPROD",
+            ((project.findProperty("armsx3.needsDotprod") as String?) == "true").toString())
 
         // The URI scheme Discord sign-in returns through. github keeps the SDK's default,
         // discord-<application id>, so DISCORD_AUTH_SCHEME is empty; play overrides both below.

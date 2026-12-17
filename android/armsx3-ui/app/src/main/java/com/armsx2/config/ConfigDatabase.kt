@@ -317,6 +317,29 @@ object ConfigDatabase {
         "NPEA00256" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
         "NPJA00062" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
         "NPHA80105" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        // Naruto Shippuden: Ultimate Ninja Storm 3: a 3072 MB VRAM allocation limit. A player on a Dimensity
+        // 9400+ tablet crashed at the Naruto vs Yamato fight at the 2048 MB phone cap and played through it
+        // at 3072 MB (issue #405, 12-16). The US, EU and JP discs, and Full Burst (US, EU), the same game.
+        // Storms 1 and 2 (same engine; the report also named a Storm 2 crash at Kakashi vs Pain) get the same,
+        // as do Storm Generations and Storm Revolution, later and heavier games on that engine.
+        "BLUS31066" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "BLES01764" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "BLJS10200" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "BLUS31350" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "BLES01951" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "BLUS30200" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "BLES00371" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "BLUS30495" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "BLES00952" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "BLJS10084" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "BLJS10043" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "BLUS30792" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "BLES01481" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "BLJS10156" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "BLUS31421" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "BLES02014" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "BLJS10267" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
+        "NPEB01986" to "Video:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\n",
         // Sonic Generations: MFC command shuffling at 1, upstream's "Delay Each Odd MFC Command"
         // (elad335, RPCS3 #19873 + #19891: "stable and graphics are good with the MFC option").
         // Without it the RSDX job system stops an SPU with STOP 0 after a while (RPCS3 issue #13072).
@@ -421,10 +444,220 @@ object ConfigDatabase {
         "BCES01908" to "Core:\n  Thread Scheduler Mode: RPCS3 Scheduler\n  SPU GETLLAR Busy Waiting Percentage: 0\n",
         "BCES01949" to "Core:\n  Thread Scheduler Mode: RPCS3 Scheduler\n  SPU GETLLAR Busy Waiting Percentage: 0\n",
         "BCUS99245" to "Core:\n  Thread Scheduler Mode: RPCS3 Scheduler\n  SPU GETLLAR Busy Waiting Percentage: 0\n",
+        // NHL 12: EA's job manager hands out work through one shared line, 280,000 atomic writes a
+        // second, and every one took the memory lock with accurate reservations on (2.6 million in
+        // 10 s). Off, the game felt a lot smoother on the Odin 3 (12-15). Its six job threads then
+        // spent ~95% of their time polling each other for tiny jobs (real job work ~1/3 of a core in
+        // all); the core now lets only two of them poll at once for every EA job-manager game (SPUThread.cpp).
+        // Sleeping GETLLAR polls (busy waiting 0) changed nothing, so it is not set.
+        // SSX (2012, every disc and digital release): the same EA job manager, but it mixes its audio in
+        // jobs, and even the kernel-only job manager limit left it "a bit messed up" (12-15). Preferred
+        // SPU Threads 6 turns the limit off (clean audio, more CPU); reservations off is fine with it.
+        // Waking waiters at once instead fixed nothing: the 1 ms sleeps ARE the saving (618% CPU).
+        // Network off: an RPCN profile lookup hands it an https avatar address and its file thread
+        // crashes on it (twice at the same spot). It filled the 2 GB video memory cap in three minutes
+        // and ran out while stopping, so 3 GB.
+        "BLUS30849" to "Core:\n  Preferred SPU Threads: 6\n  Accurate SPU Reservations: false\nVideo:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\nNet:\n  PSN status: Disconnected\n",
+        "BLES01437" to "Core:\n  Preferred SPU Threads: 6\n  Accurate SPU Reservations: false\nVideo:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\nNet:\n  PSN status: Disconnected\n",
+        "BLAS50445" to "Core:\n  Preferred SPU Threads: 6\n  Accurate SPU Reservations: false\nVideo:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\nNet:\n  PSN status: Disconnected\n",
+        "BLJM60440" to "Core:\n  Preferred SPU Threads: 6\n  Accurate SPU Reservations: false\nVideo:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\nNet:\n  PSN status: Disconnected\n",
+        "BLJM60552" to "Core:\n  Preferred SPU Threads: 6\n  Accurate SPU Reservations: false\nVideo:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\nNet:\n  PSN status: Disconnected\n",
+        "NPUB30892" to "Core:\n  Preferred SPU Threads: 6\n  Accurate SPU Reservations: false\nVideo:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\nNet:\n  PSN status: Disconnected\n",
+        "NPEB01121" to "Core:\n  Preferred SPU Threads: 6\n  Accurate SPU Reservations: false\nVideo:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\nNet:\n  PSN status: Disconnected\n",
+        "NPJB00240" to "Core:\n  Preferred SPU Threads: 6\n  Accurate SPU Reservations: false\nVideo:\n  Vulkan:\n    VRAM allocation limit (MB): 3072\nNet:\n  PSN status: Disconnected\n",
+        // FIFA 19 (Legacy Edition, every release): FIFA 18 with updated rosters on the same game, so the
+        // same reservations off (inferred, not run itself).
+        "BLUS31617" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLES02258" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLAS57004" to "Core:\n  Accurate SPU Reservations: false\n",
+        "NPEB02461" to "Core:\n  Accurate SPU Reservations: false\n",
+        // FIFA 18 (Legacy Edition, every disc release): the same EA job manager. Reservations off played well
+        // at 60 fps for a tester (12-15).
+        "BLUS31610" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLUS31611" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLES02250" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLAS57003" to "Core:\n  Accurate SPU Reservations: false\n",
+        // NHL 10 (every disc release): the same EA job manager, Accurate SPU Reservations off; played really well on the Odin 3 at ~60 fps (12-15).
+        "BLUS30345" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLES00567" to "Core:\n  Accurate SPU Reservations: false\n",
+        // NHL 11 (every disc release): the same EA job manager, Accurate SPU Reservations off; inferred: between NHL 10 and NHL 12, both good (not run itself).
+        "BLUS30568" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLES00984" to "Core:\n  Accurate SPU Reservations: false\n",
+        // NHL 15 and NHL Legacy Edition (every release): NHL 14 updated on the same game, so the same
+        // reservations off (inferred, not run themselves).
+        "BLUS31436" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLUS31485" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLES02037" to "Core:\n  Accurate SPU Reservations: false\n",
+        "NPUB31501" to "Core:\n  Accurate SPU Reservations: false\n",
+        "NPEB02030" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLUS31540" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLES02153" to "Core:\n  Accurate SPU Reservations: false\n",
+        "NPEB02237" to "Core:\n  Accurate SPU Reservations: false\n",
+        // NHL 13 (every release): the same EA job manager, Accurate SPU Reservations off; inferred: between NHL 12 and NHL 14, both good (not run itself).
+        "BLUS31003" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLUS31060" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLES01691" to "Core:\n  Accurate SPU Reservations: false\n",
+        "NPUB30792" to "Core:\n  Accurate SPU Reservations: false\n",
+        "NPEB01029" to "Core:\n  Accurate SPU Reservations: false\n",
+        // NHL 14 (every release): the same EA job manager, Accurate SPU Reservations off; played well for a tester (12-15).
+        "BLUS31179" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLES01853" to "Core:\n  Accurate SPU Reservations: false\n",
+        "NPUB31207" to "Core:\n  Accurate SPU Reservations: false\n",
+        "NPEB01340" to "Core:\n  Accurate SPU Reservations: false\n",
+        // FIFA 14 (every release): the same EA job manager, Accurate SPU Reservations off; inferred: between FIFA 13 and FIFA 18, both good (not run itself).
+        "BLUS31189" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLUS31190" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLUS31323" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLES01876" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLES01877" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLAS50637" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLJM61069" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLJM61087" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLJM61132" to "Core:\n  Accurate SPU Reservations: false\n",
+        "NPUB31223" to "Core:\n  Accurate SPU Reservations: false\n",
+        "NPUB31328" to "Core:\n  Accurate SPU Reservations: false\n",
+        "NPEB01384" to "Core:\n  Accurate SPU Reservations: false\n",
+        "NPEB01820" to "Core:\n  Accurate SPU Reservations: false\n",
+        "NPJB00428" to "Core:\n  Accurate SPU Reservations: false\n",
+        // FIFA 15 (every release): the same EA job manager, Accurate SPU Reservations off; inferred: between FIFA 13 and FIFA 18 (not run itself).
+        "BLUS31443" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLUS31457" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLES02048" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLES02049" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLAS50742" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLJM61202" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLJM61213" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLJM61285" to "Core:\n  Accurate SPU Reservations: false\n",
+        "NPUB31517" to "Core:\n  Accurate SPU Reservations: false\n",
+        "NPUB31534" to "Core:\n  Accurate SPU Reservations: false\n",
+        "NPEB02045" to "Core:\n  Accurate SPU Reservations: false\n",
+        "NPEB02046" to "Core:\n  Accurate SPU Reservations: false\n",
+        "NPJB00638" to "Core:\n  Accurate SPU Reservations: false\n",
+        // FIFA 16 (every release): the same EA job manager, Accurate SPU Reservations off; inferred: between FIFA 13 and FIFA 18 (not run itself).
+        "BLUS31543" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLUS31553" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLES02161" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLAS50808" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLJM61281" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLJM61306" to "Core:\n  Accurate SPU Reservations: false\n",
+        "NPEB02258" to "Core:\n  Accurate SPU Reservations: false\n",
+        // FIFA 17 (every release): the same EA job manager, Accurate SPU Reservations off; inferred: between FIFA 13 and FIFA 18 (not run itself).
+        "BLUS31593" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLES02233" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLAS50825" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLJM61340" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLJM61348" to "Core:\n  Accurate SPU Reservations: false\n",
+        "NPEB02408" to "Core:\n  Accurate SPU Reservations: false\n",
+        // NBA JAM (2010) (every disc release): EA, Accurate SPU Reservations off played well with clean audio for a tester (12-15).
+        "BLUS30696" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLUS30969" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLES01162" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLAS50295" to "Core:\n  Accurate SPU Reservations: false\n",
+        // NBA Live 08 (every disc release): EA, Accurate SPU Reservations off played well with clean audio for a tester (12-15).
+        "BLUS30060" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLES00119" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLAS50022" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLKS20033" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLJM60045" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLJM60135" to "Core:\n  Accurate SPU Reservations: false\n",
+        // NBA Live 09 (every disc release): EA, Accurate SPU Reservations off played well with clean audio for a tester (12-15).
+        "BLUS30173" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLES00302" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLAS50070" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLKS20083" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLJM60096" to "Core:\n  Accurate SPU Reservations: false\n",
+        // NBA Live 10 (every disc release): inferred from NBA Live 08 and 09, both good (not run itself; the last
+        // NBA Live on PS3, so nothing newer brackets it).
+        "BLUS30393" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLES00637" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLAS50147" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLJM60171" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLJM60261" to "Core:\n  Accurate SPU Reservations: false\n",
+        // Sonic Unleashed (every release): the PS3 game runs uncapped and swings between 30 and 60, which
+        // judders on Android; a 30 fps limit (as on Xbox 360) plays much more evenly (tester, 12-15).
+        // SPU Block Size Giga (Mega helped 21 -> 22.5), so SPURS kernel 0 (the hub's pace) runs as larger compiled blocks.
+        "BLUS30244" to "Video:\n  Frame limit: 30\nCore:\n  SPU Block Size: Giga\n",
+        "BLES00425" to "Video:\n  Frame limit: 30\nCore:\n  SPU Block Size: Giga\n",
+        "BLAS50082" to "Video:\n  Frame limit: 30\nCore:\n  SPU Block Size: Giga\n",
+        "NPUB31204" to "Video:\n  Frame limit: 30\nCore:\n  SPU Block Size: Giga\n",
+        "NPEB01347" to "Video:\n  Frame limit: 30\nCore:\n  SPU Block Size: Giga\n",
+        // Fight Night Champion (every disc and digital release): the same EA job manager (threads "Thread 0"
+        // to "Thread 5"). Reservations off worked nicely on the Odin 3 (12-15).
+        "BLUS30608" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLES01039" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLAS50313" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLJM60267" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLJM60445" to "Core:\n  Accurate SPU Reservations: false\n",
+        "NPUB30595" to "Core:\n  Accurate SPU Reservations: false\n",
+        "NPEB00730" to "Core:\n  Accurate SPU Reservations: false\n",
+        // FIFA 09 (every disc release): the same EA job manager, Accurate SPU Reservations off; played well on the Odin 3; the job manager limit made its audio stutter, Preferred SPU Threads 6 cleared it (12-15).
+        "BLUS30176" to "Core:\n  Preferred SPU Threads: 6\n  Accurate SPU Reservations: false\n",
+        "BLES00314" to "Core:\n  Preferred SPU Threads: 6\n  Accurate SPU Reservations: false\n",
+        "BLES00315" to "Core:\n  Preferred SPU Threads: 6\n  Accurate SPU Reservations: false\n",
+        "BLED00339" to "Core:\n  Preferred SPU Threads: 6\n  Accurate SPU Reservations: false\n",
+        "BLAS50071" to "Core:\n  Preferred SPU Threads: 6\n  Accurate SPU Reservations: false\n",
+        "BLJM60103" to "Core:\n  Preferred SPU Threads: 6\n  Accurate SPU Reservations: false\n",
+        "BLKS20101" to "Core:\n  Preferred SPU Threads: 6\n  Accurate SPU Reservations: false\n",
+        "NPEL00095" to "Core:\n  Preferred SPU Threads: 6\n  Accurate SPU Reservations: false\n",
+        // FIFA 10 (every disc release): the same EA job manager, Accurate SPU Reservations off; inferred from FIFA 09 and FIFA 13 (not run itself); limit off like FIFA 09 for its audio.
+        "BLUS30385" to "Core:\n  Preferred SPU Threads: 6\n  Accurate SPU Reservations: false\n",
+        "BLES00615" to "Core:\n  Preferred SPU Threads: 6\n  Accurate SPU Reservations: false\n",
+        "BLED00702" to "Core:\n  Preferred SPU Threads: 6\n  Accurate SPU Reservations: false\n",
+        "BLAS50145" to "Core:\n  Preferred SPU Threads: 6\n  Accurate SPU Reservations: false\n",
+        "BLKS20153" to "Core:\n  Preferred SPU Threads: 6\n  Accurate SPU Reservations: false\n",
+        "BLJM60175" to "Core:\n  Preferred SPU Threads: 6\n  Accurate SPU Reservations: false\n",
+        "BLJM60260" to "Core:\n  Preferred SPU Threads: 6\n  Accurate SPU Reservations: false\n",
+        // FIFA 11 (every disc release): the same EA job manager, Accurate SPU Reservations off; inferred from FIFA 09 and FIFA 13 (not run itself); limit off like FIFA 09 for its audio.
+        "BLUS30630" to "Core:\n  Preferred SPU Threads: 6\n  Accurate SPU Reservations: false\n",
+        "BLES01059" to "Core:\n  Preferred SPU Threads: 6\n  Accurate SPU Reservations: false\n",
+        "BLED01075" to "Core:\n  Preferred SPU Threads: 6\n  Accurate SPU Reservations: false\n",
+        "BLAS50229" to "Core:\n  Preferred SPU Threads: 6\n  Accurate SPU Reservations: false\n",
+        "BLAS50339" to "Core:\n  Preferred SPU Threads: 6\n  Accurate SPU Reservations: false\n",
+        "BLJM60274" to "Core:\n  Preferred SPU Threads: 6\n  Accurate SPU Reservations: false\n",
+        "BLJM61011" to "Core:\n  Preferred SPU Threads: 6\n  Accurate SPU Reservations: false\n",
+        // FIFA 12 (every disc release): the same EA job manager, Accurate SPU Reservations off; inferred from FIFA 09 and FIFA 13 (not run itself); limit off like FIFA 09 for its audio.
+        "BLUS30809" to "Core:\n  Preferred SPU Threads: 6\n  Accurate SPU Reservations: false\n",
+        "BLES01382" to "Core:\n  Preferred SPU Threads: 6\n  Accurate SPU Reservations: false\n",
+        "BLED01438" to "Core:\n  Preferred SPU Threads: 6\n  Accurate SPU Reservations: false\n",
+        "BLAS50370" to "Core:\n  Preferred SPU Threads: 6\n  Accurate SPU Reservations: false\n",
+        "BLAS50469" to "Core:\n  Preferred SPU Threads: 6\n  Accurate SPU Reservations: false\n",
+        "BLJM60996" to "Core:\n  Preferred SPU Threads: 6\n  Accurate SPU Reservations: false\n",
+        "BLJM60472" to "Core:\n  Preferred SPU Threads: 6\n  Accurate SPU Reservations: false\n",
+        "NPUB30570" to "Core:\n  Preferred SPU Threads: 6\n  Accurate SPU Reservations: false\n",
+        "NPEB00688" to "Core:\n  Preferred SPU Threads: 6\n  Accurate SPU Reservations: false\n",
+        // FIFA 13 (every disc and digital release): the same EA job manager (threads named "Shared").
+        // Reservations off played great on the Odin 3 (12-15).
+        "BLUS30998" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLUS31050" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLES01676" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLES01677" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLAS50514" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLJM60514" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLJM61058" to "Core:\n  Accurate SPU Reservations: false\n",
+        "NPUB30835" to "Core:\n  Accurate SPU Reservations: false\n",
+        "NPEB01030" to "Core:\n  Accurate SPU Reservations: false\n",
+        // Madden NFL 13 (every disc and digital release): the same EA job manager, reservations off
+        // played well (tester, 12-15). Not Madden NFL 12: with them off its field drew black with
+        // garbage and the sideline players lost their textures; with them on it is fixed and smooth.
+        "BLAS50503" to "Core:\n  Accurate SPU Reservations: false\n",
+        "NPUB30731" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLES01603" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLUS30973" to "Core:\n  Accurate SPU Reservations: false\n",
+        // Skate 3 (US, EU, Japan): the same EA job manager. Accurate SPU Reservations off took its memory
+        // locks from 690,000 to 270,000 per 10 s and it played "really smooth" on the Odin 3 (12-15).
+        "BLUS30464" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLJM60437" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLJM60296" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLES00760" to "Core:\n  Accurate SPU Reservations: false\n",
+        "NPUB30761" to "Core:\n  Accurate SPU Reservations: false\n",
+        "NPEB00961" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLES01357" to "Core:\n  Accurate SPU Reservations: false\n",
+        "BLUS30791" to "Core:\n  Accurate SPU Reservations: false\n",
+
         "NPEA00457" to "Core:\n  Thread Scheduler Mode: RPCS3 Scheduler\n  SPU GETLLAR Busy Waiting Percentage: 0\n",
         "NPUA80908" to "Core:\n  Thread Scheduler Mode: RPCS3 Scheduler\n  SPU GETLLAR Busy Waiting Percentage: 0\n",
 
-        // The Last of Us: Stub PPU Traps at 1 and SPU Cache off; Pause Game During SPU Compilation off.
+        // The Last of Us: Stub PPU Traps at 1 and SPU Cache on; Pause Game During SPU Compilation off.
         //
         // Its loading screen reaches thousands of SPU functions the first time. When each one compiled
         // on the spot, its SPU stalled while the game kept waiting on it, and both failures on the Odin 3
@@ -439,20 +672,19 @@ object ConfigDatabase {
         // Traps 1 is RPCS3's own answer to that assert on ARM (its wiki, for macOS): if a wait runs out
         // anyway the game carries on, and the log says "PPU Trap: Stubbing".
         //
-        // SPU Cache off, as for Blades of Time: every boot that built the saved SPU list first (14,116
-        // functions) stalled on a loading screen, file reads stopped, the SPUs idle and the main
-        // thread spinning, while boots that compiled as the game ran loaded through every time (Odin
-        // 3, 11-10, four boots each way, with and without the pause). Compiled code still comes from
-        // the SPU object cache as each function is first run, so later boots do not compile again.
-        "BCUS98174" to "Core:\n  Pause Game During SPU Compilation: false\n  Stub PPU Traps: 1\n  SPU Cache: false\n",
-        "BCES01584" to "Core:\n  Pause Game During SPU Compilation: false\n  Stub PPU Traps: 1\n  SPU Cache: false\n",
-        "BCES01585" to "Core:\n  Pause Game During SPU Compilation: false\n  Stub PPU Traps: 1\n  SPU Cache: false\n",
-        "BCJS37010" to "Core:\n  Pause Game During SPU Compilation: false\n  Stub PPU Traps: 1\n  SPU Cache: false\n",
-        "BCAS20270" to "Core:\n  Pause Game During SPU Compilation: false\n  Stub PPU Traps: 1\n  SPU Cache: false\n",
-        "NPUA80960" to "Core:\n  Pause Game During SPU Compilation: false\n  Stub PPU Traps: 1\n  SPU Cache: false\n",
-        "NPEA00435" to "Core:\n  Pause Game During SPU Compilation: false\n  Stub PPU Traps: 1\n  SPU Cache: false\n",
-        "NPHA80243" to "Core:\n  Pause Game During SPU Compilation: false\n  Stub PPU Traps: 1\n  SPU Cache: false\n",
-        "NPJA00096" to "Core:\n  Pause Game During SPU Compilation: false\n  Stub PPU Traps: 1\n  SPU Cache: false\n",
+        // SPU Cache on. It was off from 11-10 (boots that built the saved SPU list stalled on a loading
+        // screen) and on again from 12-13 after the job-list restart (a49305aec). On 12-15 the menu fell
+        // to 10 fps with it on, but those runs also had host GPU labels on, which slowed everything on
+        // the Odin 3 and is gone now. New key order: the title's file has held all three earlier blocks.
+        "BCUS98174" to "Core:\n  Pause Game During SPU Compilation: false\n  SPU Cache: true\n  Stub PPU Traps: 1\n",
+        "BCES01584" to "Core:\n  Pause Game During SPU Compilation: false\n  SPU Cache: true\n  Stub PPU Traps: 1\n",
+        "BCES01585" to "Core:\n  Pause Game During SPU Compilation: false\n  SPU Cache: true\n  Stub PPU Traps: 1\n",
+        "BCJS37010" to "Core:\n  Pause Game During SPU Compilation: false\n  SPU Cache: true\n  Stub PPU Traps: 1\n",
+        "BCAS20270" to "Core:\n  Pause Game During SPU Compilation: false\n  SPU Cache: true\n  Stub PPU Traps: 1\n",
+        "NPUA80960" to "Core:\n  Pause Game During SPU Compilation: false\n  SPU Cache: true\n  Stub PPU Traps: 1\n",
+        "NPEA00435" to "Core:\n  Pause Game During SPU Compilation: false\n  SPU Cache: true\n  Stub PPU Traps: 1\n",
+        "NPHA80243" to "Core:\n  Pause Game During SPU Compilation: false\n  SPU Cache: true\n  Stub PPU Traps: 1\n",
+        "NPJA00096" to "Core:\n  Pause Game During SPU Compilation: false\n  SPU Cache: true\n  Stub PPU Traps: 1\n",
 
         // Blur: background SPU compiling, like every other title. Its splash video went black with it
         // on (11-10) and played with the pause on instead (a test build), which pointed at the

@@ -68,18 +68,7 @@ object Rpcs3Bridge {
      * that would have worked is worse than the crash this avoids.
      */
     private fun unsupportedCpuReason(): String? {
-        val caps = kernelHwcap()
-        if (caps == null) {
-            android.util.Log.w("ARMSX3", "CPU check: AT_HWCAP could not be read, not checking")
-            return null
-        }
-        android.util.Log.i("ARMSX3", "CPU check: AT_HWCAP=0x" + java.lang.Long.toHexString(caps))
-
-        val missing = buildList {
-            if ((caps and HWCAP_ATOMICS) == 0L) add("LSE atomics")
-            if ((caps and HWCAP_ASIMDRDM) == 0L) add("RDMA")
-        }
-
+        val missing = missingCpuFeatures
         if (missing.isEmpty()) return null
 
         val names = missing.joinToString(separator = " and ")
@@ -87,11 +76,99 @@ object Rpcs3Bridge {
             "(missing " + names + "). No ARMSX3 build can run on it."
     }
 
+    /**
+     * The ARMv8.1 features this CPU lacks, by name; empty when it can run games (or when the
+     * hwcaps cannot be read, see above). Read once. The UI asks this before setup, so an ARMv8.0
+     * phone is offered remote play only instead of a setup it can never finish.
+     */
+    @JvmStatic
+    val missingCpuFeatures: List<String> by lazy {
+        val caps = kernelHwcap()
+        if (caps == null) {
+            android.util.Log.w("ARMSX3", "CPU check: AT_HWCAP could not be read, not checking")
+            return@lazy emptyList()
+        }
+        android.util.Log.i("ARMSX3", "CPU check: AT_HWCAP=0x" + java.lang.Long.toHexString(caps))
+        // LSE atomics decide it. RDMA is a required part of ARMv8.1 Advanced SIMD, so a CPU with
+        // LSE has it, but older kernels never set its hwcap bit: a Snapdragon 845 (Cortex-A75/A55,
+        // ARMv8.2) on Android 10 was told it was ARMv8.0, "missing RDMA" (12-11). A missing RDMA
+        // bit is named only alongside missing atomics, where the CPU really is ARMv8.0.
+        val hasAtomics = (caps and HWCAP_ATOMICS) != 0L
+        val hasRdmBit = (caps and HWCAP_ASIMDRDM) != 0L
+        if (hasAtomics && !hasRdmBit) {
+            android.util.Log.i("ARMSX3", "CPU check: LSE present, RDMA bit not reported by this kernel; treating as ARMv8.1+")
+        }
+        buildList {
+            if (!hasAtomics) {
+                add("LSE atomics")
+                if (!hasRdmBit) add("RDMA")
+            }
+        }
+    }
+
+    /**
+     * This APK is one of the ARMv8.2 builds (a11/a13/a15) and this CPU lacks the dot product
+     * instructions they are compiled with, so the first game to reach one dies with SIGILL. The
+     * legacy build is the right one for it, and the app says so instead of crashing mid-game.
+     *
+     * ARMv8.2 leaves dot product optional and some 8.2 cores left it out: a Snapdragon 845
+     * (Kryo 385) on Android 10 crashed in Sonic 4 on a UDOT the compiler made from a bitset count
+     * (12-12). The in-app updater already sends such phones the legacy APK; this catches a manual
+     * install of the wrong one.
+     *
+     * The kernel's answer settles it when it says yes. When it says no, the core models decide,
+     * because kernels before 4.15 never report dot product even on cores that have it: only a
+     * core known to lack it counts, so an old kernel on a newer chip is never told it is wrong.
+     */
+    @JvmStatic
+    val needsLegacyBuild: Boolean by lazy {
+        if (!com.armsx2.BuildConfig.NEEDS_DOTPROD) return@lazy false
+        // An ARMv8.0 CPU gets remote play only, which is the better answer for it.
+        if (missingCpuFeatures.isNotEmpty()) return@lazy false
+        val caps = kernelHwcap()
+        if (caps != null && (caps and HWCAP_ASIMDDP) != 0L && (caps and HWCAP_ASIMDHP) != 0L) {
+            return@lazy false
+        }
+        val lacking = coreModels().filter { it in CORES_WITHOUT_DOTPROD }
+        if (lacking.isNotEmpty()) {
+            android.util.Log.w("ARMSX3", "CPU check: cores without dot product " +
+                lacking.distinct().joinToString { "0x" + java.lang.Long.toHexString(it) } +
+                ", this build needs it: pointing at the legacy build")
+        }
+        lacking.isNotEmpty()
+    }
+
+    /** (implementer shl 12) or part, as /proc/cpuinfo lists them per core. */
+    private val CORES_WITHOUT_DOTPROD = setOf(
+        // Arm: Cortex-A34, A35, A53, A57, A72, A73
+        0x41d02L, 0x41d04L, 0x41d03L, 0x41d07L, 0x41d08L, 0x41d09L,
+        // Qualcomm: Kryo (820), Kryo 2xx (835/660), Kryo 3xx (845/710/670)
+        0x51201L, 0x51205L, 0x51211L, 0x51800L, 0x51801L, 0x51802L, 0x51803L,
+        // Samsung: Exynos M1, M2, M3
+        0x53001L, 0x53002L, 0x53003L,
+    )
+
+    /** Every listed core's implementer and part from /proc/cpuinfo; empty if it cannot be read. */
+    private fun coreModels(): List<Long> = runCatching {
+        val out = mutableListOf<Long>()
+        var implementer: Long? = null
+        File("/proc/cpuinfo").forEachLine { line ->
+            val value = line.substringAfter(':', "").trim()
+            when {
+                line.startsWith("CPU implementer") -> implementer = java.lang.Long.decode(value)
+                line.startsWith("CPU part") -> implementer?.let { out += (it shl 12) or java.lang.Long.decode(value) }
+            }
+        }
+        out.toList()
+    }.getOrDefault(emptyList())
+
     // arm64 <linux/auxvec.h> and <asm/hwcap.h>
     private const val AT_NULL = 0L
     private const val AT_HWCAP = 16L
     private const val HWCAP_ATOMICS = 1L shl 8
+    private const val HWCAP_ASIMDHP = 1L shl 10
     private const val HWCAP_ASIMDRDM = 1L shl 12
+    private const val HWCAP_ASIMDDP = 1L shl 20
 
     /**
      * AT_HWCAP from /proc/self/auxv, or null if it cannot be read. The file is pairs of
@@ -114,19 +191,6 @@ object Rpcs3Bridge {
         hwcap
     }.getOrNull()
 
-    /** Toast on the main looper -- Toast.makeText throws on a thread with no Looper. */
-    private fun reportFatal(context: Context, message: String) {
-        runCatching {
-            android.os.Handler(android.os.Looper.getMainLooper()).post {
-                runCatching {
-                    android.widget.Toast.makeText(
-                        context.applicationContext, message, android.widget.Toast.LENGTH_LONG,
-                    ).show()
-                }
-            }
-        }
-    }
-
     // ---------------------------------------------------------------
     // Lifecycle
     // ---------------------------------------------------------------
@@ -144,10 +208,10 @@ object Rpcs3Bridge {
             val libDir = context.applicationInfo.nativeLibraryDir
             ARMSX3.nativeLibDirectory = libDir
             // Before the dlopen, which is where an unsupported CPU dies with no explanation.
+            // No toast: the app opens on a screen that says this and offers remote play only.
             unsupportedCpuReason()?.let { reason ->
                 unsupportedCpuMessage = reason
                 android.util.Log.e("ARMSX3", reason)
-                reportFatal(context, reason)
                 return
             }
 
@@ -378,6 +442,12 @@ object Rpcs3Bridge {
         // the normal case for anything booted before. RPCS3's own front-end passes it through
         // for that reason. Treating it as an error turned a re-boot into "Game failed to
         // start: AlreadyAdded" and sent the user back to the library.
+        // StillRunning: the last game would not finish stopping (SSX, 12-15: its graphics thread
+        // ran out of video memory while stopping and the stop hung). Nothing can boot over that,
+        // so restart the app and boot this game in the fresh process instead of failing.
+        if (result == BootResult.StillRunning) {
+            appContext?.let { com.armsx2.runtime.RestartActivity.restartAndBoot(it, target) }
+        }
         if (result != BootResult.NoErrors && result != BootResult.AlreadyAdded) {
             lastBootError = result.name
             android.util.Log.e("ARMSX3", "boot failed: ${result.name} path=$target")

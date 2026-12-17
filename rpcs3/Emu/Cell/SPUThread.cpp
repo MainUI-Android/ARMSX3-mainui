@@ -35,6 +35,7 @@
 #include <cmath>
 #include <cfenv>
 #include <thread>
+#include <unordered_map>
 #include <shared_mutex>
 #include <span>
 #include "util/vm.hpp"
@@ -437,7 +438,114 @@ static u64 rdata_tsc_to_ns(u64 ticks)
 }
 #endif
 
-#ifdef __APPLE__
+// SPU poll parking runs only on EA Job Manager threads ("Job Manager - Job Thread", 12-15). Their idle
+// loops re-read unchanged memory with plain GETs: parking them took Skate 3 from 56-69% CPU to 28%.
+// SPURS kernels (The Last of Us) parked 13-42% of the time and picked up each new job late, down to
+// 10 fps, so they never park. The hooks stay compiled into SPU code for every game, so the SPU cache
+// key does not change; only the parking is skipped. Decided per SPU thread, the first time it runs a
+// DMA command: by its name, or by the job manager's own code. Games rename the threads (Madden NFL 12
+// calls them "Render-Ant-Sim-Comp-Movie 1/5", FIFA 13 "Shared"), and the kernel moves between
+// versions, but one of its routines is the same bytes in every one seen: at 0x3fbe0 in NHL 12 and
+// Madden NFL 12, at 0x3fd28 in FIFA 13 (12-15). So it is looked for anywhere in the top 8 KB of local
+// storage, where the kernel lives.
+static bool spu_is_ea_job_manager(spu_thread& spu)
+{
+	static constexpr u8 s_routine[24] =
+	{
+		0x3e, 0xc2, 0x3f, 0x84, 0x30, 0xff, 0xff, 0x05, 0xb0, 0x41, 0x41, 0x84,
+		0x20, 0xff, 0xff, 0x02, 0x01, 0xa0, 0x04, 0x61, 0x35, 0x00, 0x27, 0x80,
+	};
+
+	if (const auto name = spu.spu_tname.load(); name && *name == "Job Manager - Job Thread")
+	{
+		return true;
+	}
+
+	for (u32 lsa = SPU_LS_SIZE - 0x2000; lsa + sizeof(s_routine) <= SPU_LS_SIZE; lsa += 4)
+	{
+		if (std::memcmp(spu._ptr<u8>(lsa), s_routine, sizeof(s_routine)) == 0)
+		{
+			return true;
+		}
+	}
+
+	return false;
+}
+
+// Each SPU thread's answer, decided at its first MFC command and kept for the thread's life. Held in a
+// shared table keyed by the thread id, not in thread_local storage: libarmsx3-core is loaded with dlopen,
+// so on Android every thread_local read goes through the dynamic TLS resolver, and this is asked twice on
+// every MFC command of every game (about 6% of Sonic Unleashed's SPURS kernel 0 at the hub, 12-15).
+// An entry is (id << 32) | answer << 1 | 1; the constructor clears the thread's slot, since ids are reused.
+static std::array<atomic_t<u64>, 256> g_spu_ea_job_manager_cache{};
+
+static usz spu_ea_cache_slot(u32 id, u32 probe)
+{
+	return ((id ^ (id >> 8) ^ (id >> 24)) + probe) % g_spu_ea_job_manager_cache.size();
+}
+
+static void spu_ea_cache_forget(u32 id)
+{
+	for (u32 probe = 0; probe < 8; probe++)
+	{
+		auto& e = g_spu_ea_job_manager_cache[spu_ea_cache_slot(id, probe)];
+
+		if (const u64 v = e.load(); (v & 1) && static_cast<u32>(v >> 32) == id)
+		{
+			e.compare_and_swap(v, 0);
+		}
+	}
+}
+
+static bool spu_poll_park_thread(spu_thread& spu)
+{
+	const u32 id = spu.id;
+	usz free_slot = umax;
+
+	for (u32 probe = 0; probe < 8; probe++)
+	{
+		const usz slot = spu_ea_cache_slot(id, probe);
+		const u64 v = g_spu_ea_job_manager_cache[slot].observe();
+
+		if ((v & 1) && static_cast<u32>(v >> 32) == id) [[likely]]
+		{
+			return (v & 2) != 0;
+		}
+
+		if (!(v & 1) && free_slot == umax)
+		{
+			free_slot = slot;
+		}
+	}
+
+	const bool on = spu_is_ea_job_manager(spu);
+	const u64 entry = (u64{id} << 32) | (on ? 2 : 0) | 1;
+
+	if (free_slot != umax)
+	{
+		g_spu_ea_job_manager_cache[free_slot].compare_and_swap(u64{0}, entry);
+	}
+
+	return on;
+}
+
+// Sonic Unleashed's SPURS kernel 0 writes one line with PUTLLUC about 320,000 times a second at the hub
+// (12-15). Under accurate reservations each one forced a write page fault and took vm::writer_lock, 710 ns
+// apiece and about 23% of the thread that sets the hub's pace. The game will not boot with accurate
+// reservations off, so for this title only the unconditional store takes the path reservations-off games
+// use: copy the line under its reservation lock and advance the timestamp, without the writer lock.
+static atomic_t<bool> g_spu_light_putlluc{false};
+
+static bool spu_light_putlluc_title(std::string_view title)
+{
+	static constexpr std::string_view s_titles[] =
+	{
+		"BLUS30244"sv, "BLES00425"sv, "BLAS50082"sv, "NPUB31204"sv, "NPEB01347"sv,
+	};
+
+	return std::find(std::begin(s_titles), std::end(s_titles), title) != std::end(s_titles);
+}
+
 // God of War III's SPUs poll shared lines with PUTLLC stores that write back the data they read.
 // Under accurate reservations each such store still advanced the line's timestamp, which cancelled
 // every other poller's reservation, so on a Mac they failed about a million PUTLLC per 5 seconds.
@@ -449,11 +557,13 @@ static bool spu_noop_putllc_keeps_reservation_title(std::string_view title)
 	static constexpr std::string_view s_titles[] =
 	{
 		"BCUS98111"sv, "BCES00510"sv, "BCES00799"sv, "BCJS37001"sv, "BCAS25003"sv, "BCKS15003"sv,
+		// Sonic Unleashed: its SPURS kernels write back an unchanged line about 70,000 times a second
+		// each on Android, so each one cancelled the others.
+		"BLUS30244"sv, "BLES00425"sv, "BLAS50082"sv, "NPUB31204"sv, "NPEB01347"sv,
 	};
 
 	return std::find(std::begin(s_titles), std::end(s_titles), title) != std::end(s_titles);
 }
-#endif
 
 #if defined(ARCH_X64)
 static FORCE_INLINE void mov_rdata_avx(__m256i* dst, const __m256i* src)
@@ -874,7 +984,32 @@ namespace spu
 			concurrent_execution_watchdog(spu_thread& spu)
 				:pc(spu.pc)
 			{
-				if (const u32 max_concurrent_instructions = g_cfg.core.preferred_spu_threads)
+				u32 max_concurrent_instructions = g_cfg.core.preferred_spu_threads;
+
+				// EA's job manager (NHL 12, Skate 3 and EA's other sports games of that era) runs six
+				// SPU threads that spend ~95% of their time polling one shared job list at the same few
+				// DMA instructions, so each held a whole host core. On Auto, two of those threads may
+				// sit at one DMA instruction at once and the rest wait their turn, which is what
+				// Preferred SPU Threads 2 did for NHL 12 (whole emulator 690% -> 230% CPU, still
+				// smooth). Job code is spread over many instructions and rarely waits.
+				//
+				// Every DMA instruction of these threads is limited, the jobs' as well as the kernel's.
+				// Limiting only the kernel (top 8 KB) was tried for SSX's audio and cost NHL 12 its
+				// 60 fps (50) and part of the saving (12-15). SSX, which mixes its audio in jobs on
+				// these threads, turns the limit off in its database entry (Preferred SPU Threads 6).
+				if (!max_concurrent_instructions && spu_poll_park_thread(spu))
+				{
+					max_concurrent_instructions = 2;
+
+					static atomic_t<bool> s_logged{false};
+
+					if (!s_logged.exchange(true))
+					{
+						spu_log.notice("EA job manager threads: at most 2 at one DMA instruction at a time (Preferred SPU Threads is Auto; first seen on '%s')", spu.get_name());
+					}
+				}
+
+				if (max_concurrent_instructions)
 				{
 					acquire_pc_address(spu, pc, g_cfg.core.spu_delay_penalty, max_concurrent_instructions);
 					active = true;
@@ -2203,6 +2338,7 @@ enum : s64
 
 spu_thread::~spu_thread()
 {
+
 	// Unmap LS and its mirrors
 	for (s64 ls_offs = 0 - SIGNED_LS_SIZE * 2; ls_offs <= SIGNED_LS_SIZE * 2; ls_offs += SIGNED_LS_SIZE)
 	{
@@ -2212,9 +2348,31 @@ spu_thread::~spu_thread()
 	utils::memory_release(ls - SIGNED_LS_SIZE * 3, SIGNED_LS_SIZE * 7);
 }
 
+// The code-trust table sits in the reserved slot below the mirrors (see spu_ls_trust). Every new
+// reservation needs it: the JIT's program entries and stores read it for every thread type.
+void spu_thread::init_ls_trust(u8* ls)
+{
+	if (!spu_trust_enabled())
+	{
+		return;
+	}
+
+	utils::memory_commit(ls - SIGNED_LS_SIZE * 3, sizeof(spu_ls_trust));
+	// The reserved slot above the mirrors holds each marked granule's bytes as they were checked
+	utils::memory_commit(ls + SIGNED_LS_SIZE * 3, SPU_LS_SIZE);
+	// On by default: every trusted entry still compares; a mismatch is logged and runs correctly
+	static const bool s_shadow = [] { const char* v = std::getenv("ARMSX3_SPU_TRUST_VERIFY"); return !(v && v[0] == '0'); }();
+	reinterpret_cast<spu_ls_trust*>(ls - SIGNED_LS_SIZE * 3)->shadow = s_shadow;
+}
+
 u8* spu_thread::map_ls(utils::shm& shm, void* ptr)
 {
 	const auto ls = ptr ? static_cast<u8*>(ptr) : static_cast<u8*>(ensure(utils::memory_reserve(SIGNED_LS_SIZE * 7, nullptr, true))) + SIGNED_LS_SIZE * 3;
+
+	if (!ptr)
+	{
+		init_ls_trust(ls);
+	}
 
 	vm::writer_lock mlock;
 
@@ -2239,6 +2397,357 @@ u8* spu_thread::map_ls(utils::shm& shm, void* ptr)
 	}
 
 	return ls;
+}
+
+bool g_spu_trust_on = false;
+
+bool spu_safe_plus_enabled()
+{
+#if defined(__ANDROID__) && defined(ARCH_ARM64)
+	static const bool s_on = []
+	{
+		// Off by default; ARMSX3_SPU_SAFE_PLUS=1 turns it on
+		const char* v = std::getenv("ARMSX3_SPU_SAFE_PLUS");
+		const bool on = v && v[0] == '1' && spu_trust_enabled();
+		spu_log.notice("SPU Safe+: %s", on ? "on (Safe programs return into the code after their calls)" : "off");
+		return on;
+	}();
+	return s_on && g_cfg.core.spu_block_size == spu_block_size_type::safe && g_cfg.core.spu_verification;
+#else
+	return false;
+#endif
+}
+
+bool spu_safe_plus_recheck_enabled()
+{
+#if defined(__ANDROID__) && defined(ARCH_ARM64)
+	static const bool s_on = []
+	{
+		const char* v = std::getenv("ARMSX3_SPU_SAFE_PLUS_RECHECK");
+		const bool on = !(v && v[0] == '0');
+		spu_log.notice("SPU Safe+ recheck: %s", on ? "on (a return that misses its trust slot compares the program instead of leaving)" : "off");
+		return on;
+	}();
+	return s_on && spu_safe_plus_enabled();
+#else
+	return false;
+#endif
+}
+
+bool spu_ret_chunks()
+{
+	return g_cfg.core.spu_block_size != spu_block_size_type::safe || spu_safe_plus_enabled();
+}
+
+bool spu_trust_enabled()
+{
+#if defined(__ANDROID__) && defined(ARCH_ARM64)
+	static const bool s_on = []
+	{
+		const char* v = std::getenv("ARMSX3_SPU_TRUST");
+		const bool on = !(v && v[0] == '0');
+		const char* sv = std::getenv("ARMSX3_SPU_TRUST_VERIFY");
+		spu_log.notice("SPU code trust: %s%s", on ? "on" : "off (ARMSX3_SPU_TRUST=0)", on && !(sv && sv[0] == '0') ? ", shadow compare on" : "");
+		g_spu_trust_on = on;
+		return on;
+	}();
+	return s_on;
+#else
+	return false;
+#endif
+}
+
+static inline u8 trust_map_load(const u8* p)
+{
+	return __atomic_load_n(p, __ATOMIC_RELAXED);
+}
+
+void spu_thread::note_ls_write_slow(u32 lsa, u32 size, bool remote)
+{
+	if (!size || !g_spu_trust_on)
+	{
+		return;
+	}
+
+	lsa &= SPU_LS_SIZE - 1;
+
+	if (size >= SPU_LS_SIZE)
+	{
+		lsa = 0;
+		size = SPU_LS_SIZE;
+	}
+	else if (lsa + size > SPU_LS_SIZE)
+	{
+		// Wraps around the end of local storage
+		const u32 first = SPU_LS_SIZE - lsa;
+		note_ls_write(lsa, first, remote);
+		note_ls_write(0, size - first, remote);
+		return;
+	}
+
+	auto& t = *trust();
+
+	if (remote)
+	{
+		// The data is in place; order it before reading which granules hold checked code. The owner
+		// marks granules, fences, then compares local storage, so one of the two sides sees the other.
+		std::atomic_thread_fence(std::memory_order_seq_cst);
+	}
+
+	const u32 last = lsa + size - 1;
+	const u32 p0 = lsa >> 12, p1 = last >> 12;
+	const u64 pages = (p1 == 63 ? ~0ull : (2ull << p1) - 1) & ~((1ull << p0) - 1);
+
+	if (!(__atomic_load_n(&t.code_pages, __ATOMIC_RELAXED) & pages))
+	{
+		return;
+	}
+
+	// Only a real change counts. SPURS loads the same job code into the same place over and over;
+	// a write that leaves every marked granule as it was when its code was checked changes nothing.
+	// Each marked granule kept a copy of its bytes from that moment (spu_trust_mark).
+	const u32 g0 = lsa >> 7, g1 = (last >> 7) + 1;
+	const u8* const code_copy = ls + 3 * SPU_LS_SIZE;
+	bool hit = false;
+
+	for (u32 g = g0; g < g1;)
+	{
+		if (!(g & 7) && g + 8 <= g1)
+		{
+			// Skip 8 unmarked granules at once (plain load: the marker's fence covers the race)
+			u64 word;
+			std::memcpy(&word, &t.code_map[g], sizeof(word));
+
+			if (!word)
+			{
+				g += 8;
+				continue;
+			}
+		}
+
+		// One bit per quadword of the granule: only checked code that this write overlaps counts
+		if (u32 m = trust_map_load(&t.code_map[g]))
+		{
+			const u32 q0 = g == g0 ? (lsa >> 4) & 7 : 0;
+			const u32 q1 = g + 1 == g1 ? (last >> 4) & 7 : 7;
+			m &= (0x1ffu << q0) & ((2u << q1) - 1);
+
+			for (; m; m &= m - 1)
+			{
+				const u32 q = std::countr_zero(m);
+
+				if (std::memcmp(ls + g * 128 + q * 16, code_copy + g * 128 + q * 16, 16) != 0)
+				{
+					hit = true;
+					break;
+				}
+			}
+
+			if (hit)
+			{
+				break;
+			}
+		}
+
+		g++;
+	}
+
+	if (!hit)
+	{
+		t.same_writes++;
+		return;
+	}
+
+	for (u32 z = lsa >> 14; z <= last >> 14; z++)
+	{
+		__atomic_fetch_add(&t.zone_gen[z], 1, __ATOMIC_RELEASE);
+	}
+
+	if (remote)
+	{
+		__atomic_fetch_add(&t.bumps_remote, 1, __ATOMIC_RELAXED);
+		return;
+	}
+
+	t.bumps_local++;
+
+	// Only the owner clears, and only after the bump: a granule marked by a program checked before
+	// this write now belongs to a stale generation
+	u32 c = g0;
+
+	for (; c < g1 && (c & 7); c++)
+	{
+		__atomic_store_n(&t.code_map[c], u8{0}, __ATOMIC_RELAXED);
+	}
+
+	for (; c + 8 <= g1; c += 8)
+	{
+		std::memset(&t.code_map[c], 0, 8);
+	}
+
+	for (; c < g1; c++)
+	{
+		__atomic_store_n(&t.code_map[c], u8{0}, __ATOMIC_RELAXED);
+	}
+}
+
+void spu_thread::note_ls_reset()
+{
+	if (!spu_trust_enabled())
+	{
+		return;
+	}
+
+	auto& t = *trust();
+
+	for (auto& g : t.zone_gen)
+	{
+		__atomic_fetch_add(&g, 1, __ATOMIC_RELEASE);
+	}
+
+	__atomic_store_n(&t.code_pages, 0, __ATOMIC_RELAXED);
+	std::memset(t.code_map, 0, sizeof(t.code_map));
+}
+
+// Called from a program's entry stub when its slot missed: mark its code, then return the generation
+// snapshot the stub stores after its full compare passes (~0 = do not record)
+extern "C" u64 spu_trust_mark(spu_thread* spu, u32 start, u32 size)
+{
+	if (spu->get_type() != spu_type::threaded)
+	{
+		return ~0ull;
+	}
+
+	auto& t = *spu->trust();
+
+	if (t.fill_off)
+	{
+		// Throttled: the stub calls in now and then (1 in 1024 entries); re-arm after 2 seconds, so
+		// boot-time compile floods and level loads do not switch trust off for the whole session
+		if (get_system_time() - t.window_start_us < 2'000'000)
+		{
+			return ~0ull;
+		}
+
+		t.fill_off = 0;
+		t.window_fills = 0;
+		t.window_start_us = get_system_time();
+	}
+
+	t.fills++;
+
+	if (++t.window_fills >= 4096)
+	{
+		// Throttle: a thread whose code changes all the time (constant job swaps) would pay for
+		// recording without ever trusting anything. 4096 fills inside 2 ms is about 2 million a second.
+		const u64 now = get_system_time();
+
+		if (t.window_start_us && now - t.window_start_us < 2000)
+		{
+			t.fill_off = 1;
+			t.window_start_us = now;
+
+			if (t.throttles++ < 5)
+			{
+				spu_log.notice("SPU code trust: %s replaces code too often, trust paused for 2 seconds", *spu->spu_tname.load());
+			}
+
+			return ~0ull;
+		}
+
+		t.window_fills = 0;
+		t.window_start_us = now;
+	}
+
+	start &= SPU_LS_SIZE - 1;
+	const u32 last = start + size - 1;
+
+	u8* const code_copy = spu->ls + 3 * SPU_LS_SIZE;
+
+	for (u32 g = start >> 7; g <= last >> 7; g++)
+	{
+		// The bytes this check is about to accept: a later write that leaves them so is no change.
+		// Mark only the quadwords the program covers (one bit each).
+		const u32 q0 = g == start >> 7 ? (start >> 4) & 7 : 0;
+		const u32 q1 = g == last >> 7 ? (last >> 4) & 7 : 7;
+		std::memcpy(code_copy + (g & 2047) * 128, spu->ls + (g & 2047) * 128, 128);
+		__atomic_fetch_or(&t.code_map[g & 2047], static_cast<u8>((0xffu << q0) & ((2u << q1) - 1)), __ATOMIC_RELAXED);
+		__atomic_fetch_or(&t.code_pages, 1ull << ((g >> 5) & 63), __ATOMIC_RELAXED);
+	}
+
+	std::atomic_thread_fence(std::memory_order_seq_cst);
+
+	const u32 z0 = (start >> 14) & 15, z1 = (last >> 14) & 15;
+	return __atomic_load_n(&t.zone_gen[z0], __ATOMIC_ACQUIRE) + __atomic_load_n(&t.zone_gen[z1], __ATOMIC_ACQUIRE);
+}
+
+// Safe+ recheck (spu_safe_plus_recheck_enabled): a return missed its program's trust slot. Mark the
+// program first when trust is recording (as an entry does: mark, fence, then compare, so a racing
+// write is either seen by the compare or bumps the generation after the snapshot), then compare every
+// word of the program with local storage; zero words are holes, skipped as at entry.
+// Returns ~1 when the code changed (leave through the dispatcher), ~0 when it matches but no slot may
+// be recorded, else the generation snapshot to record with the program's tag.
+extern "C" u64 spu_safe_plus_recheck(spu_thread* spu, u32 start, const u32* data, u32 words, u32 trust_size)
+{
+	u64 snap = ~0ull;
+
+	// While trust is throttled the entry stubs re-arm it (they still call in now and then); a return
+	// only compares
+	if (trust_size && !spu->trust()->fill_off)
+	{
+		snap = spu_trust_mark(spu, start, trust_size);
+	}
+
+	const u8* const ls = spu->_ptr<u8>(0);
+	start &= SPU_LS_SIZE - 4;
+	u32 bad = 0;
+
+	if (start + u64{words} * 4 <= SPU_LS_SIZE)
+	{
+		for (u32 i = 0; i < words; i++)
+		{
+			u32 v;
+			std::memcpy(&v, ls + start + i * 4, 4);
+			const u32 d = data[i];
+			bad |= (v ^ d) & (d ? ~0u : 0u);
+		}
+	}
+	else
+	{
+		for (u32 i = 0; i < words; i++)
+		{
+			u32 v;
+			std::memcpy(&v, ls + ((start + i * 4) & (SPU_LS_SIZE - 4)), 4);
+			const u32 d = data[i];
+			bad |= (v ^ d) & (d ? ~0u : 0u);
+		}
+	}
+
+	return bad ? ~1ull : snap;
+}
+
+// A trusted entry failed its shadow compare: a write reached its code without being reported
+extern "C" void spu_trust_stale(spu_thread* spu)
+{
+	auto& t = *spu->trust();
+	t.shadow_pending = 0;
+
+	if (t.stale++ < 20)
+	{
+		spu_log.error("SPU code trust STALE: %s pc=0x%05x ran trusted code that no longer matches local storage", *spu->spu_tname.load(), spu->pc);
+	}
+}
+
+extern "C" void spu_trust_store(spu_thread* spu, u32 lsa)
+{
+	spu->trust()->store_calls++;
+	spu->note_ls_write(lsa, 16);
+}
+
+extern "C" void spu_trust_get(spu_thread* spu, u32 lsa, u32 size)
+{
+	spu->trust()->get_calls++;
+	spu->note_ls_write(lsa, size);
 }
 
 void spu_thread::init_spu_decoder()
@@ -2306,15 +2815,17 @@ spu_thread::spu_thread(lv2_spu_group* group, u32 index, std::string_view name, u
 	, lv2_id(lv2_id)
 	, spu_tname(make_single<std::string>(name))
 {
+	init_ls_trust(ls);
 	init_spu_decoder();
 
 #if defined(ARCH_ARM64)
 	g_spu_getllar_settle = spu_getllar_settle_title(Emu.GetTitleID());
 #endif
 
-#ifdef __APPLE__
+
 	g_spu_noop_putllc_keeps_reservation = spu_noop_putllc_keeps_reservation_title(Emu.GetTitleID());
-#endif
+	g_spu_light_putlluc = spu_light_putlluc_title(Emu.GetTitleID());
+	spu_ea_cache_forget(id);
 
 	if (g_cfg.core.mfc_debug)
 	{
@@ -2324,7 +2835,7 @@ spu_thread::spu_thread(lv2_spu_group* group, u32 index, std::string_view name, u
 
 	if (g_cfg.core.spu_decoder == spu_decoder_type::asmjit || g_cfg.core.spu_decoder == spu_decoder_type::llvm)
 	{
-		if (g_cfg.core.spu_block_size != spu_block_size_type::safe)
+		if (spu_ret_chunks())
 		{
 			// Initialize stack mirror
 			std::memset(stack_mirror.data(), 0xff, sizeof(stack_mirror));
@@ -2384,9 +2895,10 @@ spu_thread::spu_thread(utils::serial& ar, lv2_spu_group* group)
 	g_spu_getllar_settle = spu_getllar_settle_title(Emu.GetTitleID());
 #endif
 
-#ifdef __APPLE__
+
 	g_spu_noop_putllc_keeps_reservation = spu_noop_putllc_keeps_reservation_title(Emu.GetTitleID());
-#endif
+	g_spu_light_putlluc = spu_light_putlluc_title(Emu.GetTitleID());
+	spu_ea_cache_forget(id);
 
 	if (g_cfg.core.mfc_debug)
 	{
@@ -2396,7 +2908,7 @@ spu_thread::spu_thread(utils::serial& ar, lv2_spu_group* group)
 
 	if (g_cfg.core.spu_decoder != spu_decoder_type::_static && g_cfg.core.spu_decoder != spu_decoder_type::dynamic)
 	{
-		if (g_cfg.core.spu_block_size != spu_block_size_type::safe)
+		if (spu_ret_chunks())
 		{
 			// Initialize stack mirror
 			std::memset(stack_mirror.data(), 0xff, sizeof(stack_mirror));
@@ -3073,6 +3585,28 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 	u32 eal = args.eal;
 	u32 lsa = args.lsa & 0x3ffff;
 
+	// Code trust: report the local-storage write once the copy is done, whichever way this returns.
+	// remote_dst is set when a PUT/SDCRZ lands in another SPU's local storage instead.
+	struct trust_note
+	{
+		spu_thread* owner = nullptr;
+		u32 lsa = 0, size = 0;
+		bool remote = false;
+
+		~trust_note()
+		{
+			if (owner)
+			{
+				owner->note_ls_write(lsa, size, remote);
+			}
+		}
+	} trust_note_;
+
+	if (is_get && _this && args.size)
+	{
+		trust_note_ = {_this, lsa, args.size, false};
+	}
+
 	// The SPU half of the PPU store watch. A SPURS job signals completion by writing a flag in
 	// main memory, which reaches it as a PUT and through none of the paths a PPU store takes,
 	// so a field with no PPU writer is expected to turn up here.
@@ -3270,7 +3804,11 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 				if (auto ptr = spu.ls + offset; is_get)
 					src = ptr;
 				else
+				{
 					dst = ptr;
+
+					trust_note_ = {&spu, offset, args.size, &spu != _this};
+				}
 			}
 			else if (!is_get && args.size == 4 && (offset == SYS_SPU_THREAD_SNR1 || offset == SYS_SPU_THREAD_SNR2))
 			{
@@ -4176,6 +4714,22 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 
 	auto item_ptr = _ptr<const list_element>(args.eal & 0x3fff8);
 	u32 arg_lsa = args.lsa & 0x3fff0;
+
+	// Code trust: a GET list fills local storage from the first lsa onwards; report what it wrote
+	struct list_trust_note
+	{
+		spu_thread* owner;
+		const u32 start;
+		const u32& cur;
+
+		~list_trust_note()
+		{
+			if (owner && cur != start)
+			{
+				owner->note_ls_write(start, cur - start);
+			}
+		}
+	} list_trust_note_{(args.cmd & MFC_GET_CMD) ? this : nullptr, arg_lsa, arg_lsa};
 	u32 arg_size = args.size;
 
 	u8 optimization_compatible = transfer.cmd & (MFC_GET_CMD | MFC_PUT_CMD);
@@ -4850,7 +5404,6 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
 				// Keep the first comparison's loads ahead of the timestamp check below
 				atomic_fence_acquire();
 
-#ifdef __APPLE__
 				if (g_spu_noop_putllc_keeps_reservation.observe())
 				{
 					// Nothing is stored, so an unchanged timestamp after the second comparison is enough
@@ -4862,7 +5415,6 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
 
 					return false;
 				}
-#endif
 
 				if (res == rtime && cmp_rdata(rdata, vm::_ref<spu_rdata_t>(addr)) && res.compare_and_swap_test(rtime, rtime + 128))
 				{
@@ -5036,11 +5588,17 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
 				return ok;
 			}
 
-#ifdef __APPLE__
 			// A store that changes one 16-byte chunk commits with a 16-byte compare-and-swap under the
 			// range lock, then rereads the line. Any other chunk changed since the comparison means a
 			// plain store raced it, so the swap is undone and the store fails as the full lock would.
-			if (diff16_pos != umax)
+			// Apple platforms always; on Android Sonic Unleashed too (its SPURS kernels took
+			// the full lock ~26,000 times a frame at the hub, each one stopping every PPU thread).
+#ifdef __APPLE__
+			constexpr bool chunk_cas_platform = true;
+#else
+			constexpr bool chunk_cas_platform = false;
+#endif
+			if (diff16_pos != umax && (chunk_cas_platform || g_spu_light_putlluc.observe()))
 			{
 				vm::range_lock<128>(range_lock, addr, 128);
 
@@ -5066,7 +5624,25 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
 				return !undone;
 			}
 
-#endif
+			// Sonic Unleashed: a store that changes several chunks commits under the range lock
+			// with this line's reservation already held (res is locked above), so other SPU and PPU atomics on
+			// the line wait for it, as on the reservations-off SPURS path. Only plain PPU accesses to the line
+			// are not stopped; at the hub the full lock below ran ~40,000 times a frame, each one stopping
+			// every PPU thread.
+			if (g_spu_light_putlluc.observe())
+			{
+				vm::range_lock<128>(range_lock, addr, 128);
+				const bool ok = cmp_rdata(rdata, super_data);
+
+				if (ok)
+				{
+					mov_rdata(super_data, to_write);
+				}
+
+				range_lock->release(0);
+				return ok;
+			}
+
 			// Full lock (heavyweight)
 			// TODO: vm::check_addr
 			vm::writer_lock lock(addr, range_lock);
@@ -5283,7 +5859,7 @@ void do_cell_atomic_128_store(u32 addr, const void* to_write, bool lock_rsx)
 
 		u64 result = 1;
 
-		if (!g_cfg.core.spu_accurate_reservations)
+		if (!g_cfg.core.spu_accurate_reservations || g_spu_light_putlluc.observe())
 		{
 #ifdef __APPLE__
 			mov_rdata_ordered(sdata, *static_cast<const spu_rdata_t*>(to_write));
@@ -5347,7 +5923,8 @@ void spu_thread::do_putlluc(const spu_mfc_cmd& args)
 {
 	const ppu_watch_putll_report watch_report_{*this, args.eal, "PUTLLUC"};
 
-#ifdef __APPLE__
+// Android and Apple: no counter read per PUTLLUC; the reading is only used by the perf report.
+#if defined(__APPLE__) || defined(__ANDROID__)
 	perf_meter<"PUTLLUC"_u64> perf0(nullptr);
 #else
 	perf_meter<"PUTLLUC"_u64> perf0;
@@ -5977,8 +6554,202 @@ u32 evaluate_spin_optimization(std::span<u8> stats, u64 evaluate_time, const cfg
 	return busy_waiting_switch;
 }
 
+bool spu_poll_park_enabled()
+{
+	static const bool on = []
+	{
+		const char* v = std::getenv("ARMSX3_SPU_POLL_PARK");
+		return !(v && v[0] == '0');
+	}();
+	return on;
+}
+
+// (ARMSX3_SPU_POLL_PARK=0 turns it off) Automatic parking of a guest poll. A job manager waiting for work
+// GETs the same few blocks of main memory over and over and finds them unchanged: on a PS3 that loop spins on an
+// SPU nobody else needs, here it spins a host core (Skate 3: about 800,000 GETs a second per thread, half a small
+// header and half a 1-4 KB block, 1.8 GB/s of copying that brings nothing new). When a cycle of up to 4 different
+// GETs (address, LS target, size, up to 4 KB each) has brought nothing new, with no other MFC command between and
+// less than 5 us between reads, for 100 us, the thread sleeps in short slices instead, re-reading every source of
+// the cycle each slice. It wakes as soon as one differs, a mailbox, signal or event arrives, or the thread is asked
+// to stop, and after 1 ms at most it lets the guest loop run once. Nothing here knows a game, a program or an address.
+namespace
+{
+	struct spu_poll_park_state
+	{
+		u32 eal = 0, lsa = 0, size = 0;
+		u64 streak_start = 0, last_ns = 0;
+		bool told = false;
+
+		struct key_t { u32 eal, lsa, size; };
+		std::array<key_t, 4> keys{};
+		u32 nkeys = 0;
+	};
+
+	thread_local spu_poll_park_state s_poll_park;
+
+	// Called on every GET and PUT, so it reads the ARM generic timer directly instead of steady_clock
+	// (a vDSO call, ~3% of the SPU threads' C++ time in The Last of Us)
+	u64 poll_park_now_ns()
+	{
+#if defined(__aarch64__)
+		static const u64 freq = []
+		{
+			u64 f;
+			asm volatile("mrs %0, cntfrq_el0" : "=r"(f));
+			return f ? f : 1;
+		}();
+		u64 ticks;
+		asm volatile("mrs %0, cntvct_el0" : "=r"(ticks));
+		return static_cast<u64>(static_cast<unsigned __int128>(ticks) * 1'000'000'000u / freq);
+#else
+		return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+#endif
+	}
+}
+
+static void spu_poll_park_other_cmd()
+{
+	s_poll_park.streak_start = 0;
+	s_poll_park.nkeys = 0;
+}
+
+static void spu_poll_park_get(spu_thread& spu, const spu_mfc_cmd& cmd)
+{
+	auto& st = s_poll_park;
+	const u32 eal = cmd.eal, lsa = cmd.lsa & 0x3fff0, size = cmd.size;
+
+	// reads of ordinary memory up to 4 KB
+	if (!size || size > 4096 || eal >= 0xe0000000u || (lsa + size) > SPU_LS_SIZE || !vm::check_addr(eal, vm::page_readable, size))
+	{
+		st.streak_start = 0;
+		st.nkeys = 0;
+		return;
+	}
+
+	const u64 now = poll_park_now_ns();
+	const bool unchanged = std::memcmp(vm::_ptr<const u8>(eal), spu._ptr<u8>(lsa), size) == 0;
+	const bool same_cmd = st.eal == eal && st.lsa == lsa && st.size == size;
+
+	st.eal = eal, st.lsa = lsa, st.size = size;
+
+	// A cycle of up to 4 different GETs, every one bringing nothing new, each less than 5 us after the last
+	if (!unchanged || !st.streak_start || now - st.last_ns > 5'000)
+	{
+		st.streak_start = unchanged ? now : 0;
+		st.nkeys = 0;
+
+		if (unchanged)
+		{
+			st.keys[st.nkeys++] = {eal, lsa, size};
+		}
+
+		st.last_ns = now;
+		return;
+	}
+
+	bool known = false;
+
+	for (u32 i = 0; i < st.nkeys; i++)
+	{
+		known = known || (st.keys[i].eal == eal && st.keys[i].lsa == lsa && st.keys[i].size == size);
+	}
+
+	if (!known)
+	{
+		if (st.nkeys == st.keys.size())
+		{
+			// more than 4 different reads: not a small poll loop
+			st.streak_start = now;
+			st.nkeys = 0;
+		}
+
+		st.keys[st.nkeys++] = {eal, lsa, size};
+	}
+
+	if (now - st.streak_start < 100'000)
+	{
+		st.last_ns = now;
+		return;
+	}
+
+	auto all_same = [&]()
+	{
+		for (u32 i = 0; i < st.nkeys; i++)
+		{
+			const auto& k = st.keys[i];
+
+			if (std::memcmp(vm::_ptr<const u8>(k.eal), spu._ptr<u8>(k.lsa), k.size) != 0)
+			{
+				return false;
+			}
+		}
+
+		return true;
+	};
+
+	if (!st.told)
+	{
+		st.told = true;
+		spu_log.notice("SPU poll park: thread '%s' parks a poll of %u reads (first 0x%x, %u bytes to LS 0x%x)", *spu.spu_tname.load(), st.nkeys, st.keys[0].eal, st.keys[0].size, st.keys[0].lsa);
+	}
+
+	const u64 t0 = now;
+	spu.state += cpu_flag::wait;
+
+	while (true)
+	{
+		std::this_thread::sleep_for(std::chrono::microseconds(20));
+
+		if (!all_same() || spu.ch_in_mbox.get_count() || spu.ch_snr1.get_count() || spu.ch_snr2.get_count() ||
+			(spu.ch_events.load().events & spu.ch_events.load().mask) || poll_park_now_ns() - t0 >= 1'000'000)
+		{
+			break;
+		}
+
+		if ((+spu.state) - cpu_flag::wait)
+		{
+			break;
+		}
+	}
+
+	static_cast<void>(spu.test_stopped());
+	const u64 t1 = poll_park_now_ns();
+	st.last_ns = t1;
+
+	// still nothing new: the next read of the cycle parks again at once
+	if (!all_same())
+	{
+		st.streak_start = 0;
+		st.nkeys = 0;
+	}
+}
+
+// The SPU JIT copies most GETs and PUTs itself, without process_mfc_cmd: it reports each one here first
+void spu_poll_park_inline_dma(spu_thread& spu, u32 cmd, u32 eal, u32 lsa, u32 size)
+{
+	if (!spu_poll_park_thread(spu))
+	{
+		return;
+	}
+
+	if (cmd & MFC_GET_CMD)
+	{
+		spu_mfc_cmd c{};
+		c.cmd = static_cast<MFC>(cmd);
+		c.eal = eal;
+		c.lsa = lsa;
+		c.size = size;
+		spu_poll_park_get(spu, c);
+	}
+	else
+	{
+		spu_poll_park_other_cmd();
+	}
+}
+
 bool spu_thread::process_mfc_cmd()
 {
+
 	// Stall infinitely if MFC queue is full
 	while (mfc_size >= 16) [[unlikely]]
 	{
@@ -6011,6 +6782,18 @@ bool spu_thread::process_mfc_cmd()
 	spu::scheduler::concurrent_execution_watchdog watchdog(*this);
 	spu_log.trace("DMAC: (%s)", ch_mfc_cmd);
 
+	if (spu_poll_park_enabled() && spu_poll_park_thread(*this))
+	{
+		if (ch_mfc_cmd.cmd == MFC_GET_CMD || ch_mfc_cmd.cmd == MFC_GETB_CMD || ch_mfc_cmd.cmd == MFC_GETF_CMD)
+		{
+			spu_poll_park_get(*this, ch_mfc_cmd);
+		}
+		else
+		{
+			spu_poll_park_other_cmd();
+		}
+	}
+
 	switch (ch_mfc_cmd.cmd)
 	{
 	case MFC_SDCRT_CMD:
@@ -6035,7 +6818,7 @@ bool spu_thread::process_mfc_cmd()
 			raddr = last_faddr;
 			last_ftime = 0;
 			spu_watch_ls_write(this, ch_mfc_cmd, ch_mfc_cmd.lsa & 0x3ff80);
-			mov_rdata(_ref<spu_rdata_t>(ch_mfc_cmd.lsa & 0x3ff80), rdata);
+			mov_rdata(_ref<spu_rdata_t>(ch_mfc_cmd.lsa & 0x3ff80), rdata); note_ls_write(ch_mfc_cmd.lsa & 0x3ff80, 128);
 			ch_atomic_stat.set_value(MFC_GETLLAR_SUCCESS);
 			return true;
 		}
@@ -6064,7 +6847,7 @@ bool spu_thread::process_mfc_cmd()
 				if (this_time % 128 == 0 && cmp_rdata(rdata, data))
 				{
 					spu_watch_ls_write(this, ch_mfc_cmd, ch_mfc_cmd.lsa & 0x3ff80);
-					mov_rdata(_ref<spu_rdata_t>(ch_mfc_cmd.lsa & 0x3ff80), rdata);
+					mov_rdata(_ref<spu_rdata_t>(ch_mfc_cmd.lsa & 0x3ff80), rdata); note_ls_write(ch_mfc_cmd.lsa & 0x3ff80, 128);
 					ch_atomic_stat.set_value(MFC_GETLLAR_SUCCESS);
 
 					// Need to check twice for it to be accurate, the code is before and not after this check for:
@@ -6513,7 +7296,7 @@ bool spu_thread::process_mfc_cmd()
 		raddr = addr;
 		rtime = ntime;
 		spu_watch_ls_write(this, ch_mfc_cmd, ch_mfc_cmd.lsa & 0x3ff80);
-		mov_rdata(_ref<spu_rdata_t>(ch_mfc_cmd.lsa & 0x3ff80), rdata);
+		mov_rdata(_ref<spu_rdata_t>(ch_mfc_cmd.lsa & 0x3ff80), rdata); note_ls_write(ch_mfc_cmd.lsa & 0x3ff80, 128);
 
 		ch_atomic_stat.set_value(MFC_GETLLAR_SUCCESS);
 
@@ -9221,6 +10004,7 @@ void spu_thread::fast_call(u32 ls_addr)
 {
 	// LS:0x0: this is originally the entry point of the interrupt handler, but interrupts are not implemented
 	_ref<u32>(0) = 0x00000002; // STOP 2
+	note_ls_write(0, 4);
 
 	auto old_pc = pc;
 	auto old_lr = gpr[0]._u32[3];
@@ -9411,6 +10195,7 @@ bool spu_thread::try_load_debug_capture()
 
 	rewind->set_reading_state();
 	(*rewind)(std::span(ls, SPU_LS_SIZE)); // span serialization doesn't remember size which is what we need
+	note_ls_reset();
 	serialize_common(*rewind);
 	current_rewind_capture_idx--;
 

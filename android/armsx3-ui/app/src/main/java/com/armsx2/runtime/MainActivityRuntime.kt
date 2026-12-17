@@ -481,6 +481,9 @@ open class MainActivityRuntime : ComponentActivity() {
 
         private var m_szGamefile = ""
         private val pendingExternalLaunch = mutableStateOf<String?>(null)
+        // The queued launch is ARMSX3's own restart (RestartActivity), not another app's: the
+        // player picked it in ARMSX3, so stopping it returns to the library like any other game.
+        @Volatile private var pendingLaunchIsRestart = false
         // A library game tapped before native init finished — deferred and fired once
         // nativeReady. Fixes the first-cold-launch / DeX crash: applyRendererPrefs
         // pushed GS settings before the base settings layer existed → native SIGSEGV.
@@ -1140,13 +1143,15 @@ open class MainActivityRuntime : ComponentActivity() {
             val queued = pendingExternalLaunch.value
             if (queued.isNullOrEmpty()) return
             pendingExternalLaunch.value = null
+            val restart = pendingLaunchIsRestart
+            pendingLaunchIsRestart = false
             // Launching from a frontend (Cocoon/Daijisho/ES-DE) used to pass a null GameInfo,
             // so settingsKey was null and launchGame resolved GLOBAL settings — per-game
             // settings, per-game memory cards and per-game orientation all silently ignored,
             // while the same title launched from our own library applied them correctly.
             // Build a GameInfo for the incoming URI so the external path keys off the same
             // settingsKey the library path does (serial for discs, filename stem otherwise).
-            launchGame(queued, externalGameInfo(queued), external = true)
+            launchGame(queued, externalGameInfo(queued), external = !restart)
         }
 
         /**
@@ -1946,8 +1951,7 @@ open class MainActivityRuntime : ComponentActivity() {
                 .filter { it.isReadPermission }
                 .map { it.uri.toString() }
                 .toHashSet()
-            val allFiles = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-                android.os.Environment.isExternalStorageManager()
+            val allFiles = com.armsx2.ui.common.AllFilesAccess.granted(context)
             // R+ scoped storage: a /storage path is only TRULY readable with all-files.
             // File.canRead() FALSE-POSITIVES there — it returns true for a path whose
             // contents scoped storage then refuses to list — which silently defeated this
@@ -2736,6 +2740,7 @@ open class MainActivityRuntime : ComponentActivity() {
             println("DEVICE_UNSUPPORTED")
         }
         handleExternalLaunchIntent(intent)
+        com.armsx2.remoteplay.RemotePlayOnly.load(this)
         setContent {
             com.armsx2.ui.theme.Armsx2Theme {
             val themedWindowBackground = androidx.compose.material3.MaterialTheme.colorScheme.background
@@ -2773,7 +2778,7 @@ open class MainActivityRuntime : ComponentActivity() {
             // so this firing AFTER an onCreate-time call (returning user
             // with setupComplete already true) is a no-op.
             androidx.compose.runtime.LaunchedEffect(setupComplete.value) {
-                if (setupComplete.value) {
+                if (setupComplete.value && !com.armsx2.remoteplay.RemotePlayOnly.cpuCannotRunGames) {
                     kickoffEmucoreInit()
                 }
             }
@@ -2801,10 +2806,51 @@ open class MainActivityRuntime : ComponentActivity() {
                 launchPendingExternalGameIfReady()
             }
 
+            // The driver offer after an app update (DriverUpdateOffer), looked for once the library
+            // is up: not during setup, and not on a launch straight into a game.
+            androidx.compose.runtime.LaunchedEffect(
+                setupComplete.value,
+                setupEditorVisible.value,
+                nativeReady.value,
+                eState.value,
+                pendingExternalLaunch.value,
+            ) {
+                if (setupComplete.value && !setupEditorVisible.value && nativeReady.value &&
+                    eState.value == EmuState.STOPPED && pendingExternalLaunch.value == null
+                ) {
+                    com.armsx2.DriverUpdateOffer.lookOnce(applicationContext)
+                }
+            }
+
             // Setup wizard runs once. After it persists prefs and flips
             // setupComplete the main emulator UI takes over. Re-entering
             // setup requires clearing app data (or wiping the prefs key).
-            if (!setupComplete.value || setupEditorVisible.value) {
+            // A CPU the core cannot run on (ARMv8.0) never finishes setup, because firmware needs the
+            // core. It gets an explanation and remote play only instead (RemotePlayOnly).
+            if (com.armsx2.remoteplay.RemotePlayOnly.cpuCannotRunGames) {
+                if (com.armsx2.remoteplay.RemotePlayOnly.chosen.value) {
+                    com.armsx2.remoteplay.RemotePlayScreen(onBack = { moveTaskToBack(true) })
+                } else {
+                    com.armsx2.remoteplay.UnsupportedCpuScreen(
+                        onRemotePlay = { com.armsx2.remoteplay.RemotePlayOnly.choose(this@MainActivityRuntime) },
+                    )
+                }
+            } else if (com.armsx2.remoteplay.LegacyBuildNotice.showing) {
+                // An ARMv8.2 build on a CPU without dot product: games would die on the first such
+                // instruction, so point at the legacy build first (Rpcs3Bridge.needsLegacyBuild).
+                com.armsx2.remoteplay.NeedsLegacyBuildScreen(
+                    onOpenReleases = {
+                        runCatching {
+                            startActivity(
+                                android.content.Intent(
+                                    android.content.Intent.ACTION_VIEW,
+                                    android.net.Uri.parse(com.armsx2.remoteplay.LegacyBuildNotice.RELEASES_URL),
+                                ),
+                            )
+                        }
+                    },
+                )
+            } else if (!setupComplete.value || setupEditorVisible.value) {
                 com.armsx2.ui.onboarding.OnboardingScreen()
             } else if (setupComplete.value) {
                 // Per-game play-time tracking: count while RUNNING, accumulate on
@@ -3197,7 +3243,25 @@ open class MainActivityRuntime : ComponentActivity() {
         return true
     }
 
+    /** The corrected copy [SonyPadLayout] made of the event being dispatched, so its own
+     *  re-dispatch below is not corrected a second time. */
+    private var sonyKeyInFlight: KeyEvent? = null
+    private var sonyMotionInFlight: MotionEvent? = null
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // A DualSense or DualShock 4 that Android delivers out of the standard layout (Bluetooth on
+        // phones whose kernel lacks the PlayStation driver: Circle and R1 as Button C / Z, every
+        // other face and shoulder button one place off) is put back first, so menus, binding,
+        // hotkeys and the game all see Cross as Cross. No-op for every other controller.
+        if (event !== sonyKeyInFlight) {
+            val fixed = com.armsx2.input.SonyPadLayout.fixKey(event)
+            if (fixed !== event) {
+                sonyKeyInFlight = fixed
+                try {
+                    return com.armsx2.input.SonyPadLayout.dispatchFixed(fixed) { dispatchKeyEvent(it) }
+                } finally { sonyKeyInFlight = null }
+            }
+        }
         // Before anything can consume it: whether the pad is driving the menus decides whether
         // selection highlights show at all.
         com.armsx2.ui.common.PadInput.onKey(event)
@@ -4392,6 +4456,15 @@ open class MainActivityRuntime : ComponentActivity() {
     }
 
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        // The same pads' sticks and triggers, moved back to where a standard pad has them (their
+        // analog triggers otherwise arrive on axes nothing reads as triggers). See dispatchKeyEvent.
+        if (ev !== sonyMotionInFlight) {
+            val fixed = com.armsx2.input.SonyPadLayout.fixMotion(ev)
+            if (fixed !== ev) {
+                sonyMotionInFlight = fixed
+                try { return dispatchGenericMotionEvent(fixed) } finally { sonyMotionInFlight = null; fixed.recycle() }
+            }
+        }
         com.armsx2.ui.common.PadInput.onMotion(ev)
         if (com.armsx2.ui.home.LibraryScreensaver.onMotion(ev)) return true
         // Controller-input diagnostic (ARMSX2_JOYCON): logged before ANY gate so it
@@ -4667,6 +4740,7 @@ open class MainActivityRuntime : ComponentActivity() {
                 "  axis=%d (%s) src=0x%08x min=%.3f max=%.3f flat=%.3f fuzz=%.3f".format(
                     r.axis, MotionEvent.axisToString(r.axis), r.source, r.min, r.max, r.flat, r.fuzz))
         }
+        com.armsx2.input.SonyPadLayout.layoutOf(deviceId)?.let { joyconEmit("  corrected from $it") }
     }
 
     /** Throttled dump of every NON-ZERO axis on a controller motion event, so a reporter
@@ -4680,10 +4754,16 @@ open class MainActivityRuntime : ComponentActivity() {
         val now = SystemClock.uptimeMillis()
         if (now - lastJoyconMotionLogMs < 80) return
         val ranges = ev.device?.motionRanges ?: return
+        val axes = LinkedHashSet<Int>()
+        for (r in ranges) axes.add(r.axis)
+        // A corrected PlayStation pad's triggers are on axes its raw device may not list.
+        if (com.armsx2.input.SonyPadLayout.layoutOf(ev.deviceId) != null) {
+            axes.add(MotionEvent.AXIS_LTRIGGER); axes.add(MotionEvent.AXIS_RTRIGGER)
+        }
         val sb = StringBuilder()
-        for (r in ranges) {
-            val v = ev.getAxisValue(r.axis)
-            if (kotlin.math.abs(v) > 0.001f) sb.append(" %s=%.3f".format(MotionEvent.axisToString(r.axis), v))
+        for (axis in axes) {
+            val v = ev.getAxisValue(axis)
+            if (kotlin.math.abs(v) > 0.001f) sb.append(" %s=%.3f".format(MotionEvent.axisToString(axis), v))
         }
         if (sb.isEmpty()) return
         lastJoyconMotionLogMs = now
@@ -5604,6 +5684,7 @@ open class MainActivityRuntime : ComponentActivity() {
     private fun deviceHasAxis(deviceId: Int, axis: Int): Boolean {
         // A pad delivered over USB has no InputDevice to ask: it says which axes it sends.
         com.armsx2.input.UsbPadInput.hasAxis(deviceId, axis)?.let { return it }
+        com.armsx2.input.SonyPadLayout.hasAxis(deviceId, axis)?.let { return it }
         if (axis < 0) return false
         return axisPresenceCache.getOrPut((deviceId.toLong() shl 32) or (axis.toLong() and 0xffffffffL)) {
             runCatching { InputDevice.getDevice(deviceId)?.getMotionRange(axis) }.getOrNull() != null
@@ -5715,9 +5796,14 @@ open class MainActivityRuntime : ComponentActivity() {
      *  the stale dead id owning it and shunting gameplay to an un-armed pad (#394). Registered in
      *  onCreate and kept alive across pause so the wake-time remove/add is caught. */
     private val inputDeviceListener = object : android.hardware.input.InputManager.InputDeviceListener {
-        override fun onInputDeviceAdded(deviceId: Int) {}
-        override fun onInputDeviceChanged(deviceId: Int) {}
+        override fun onInputDeviceAdded(deviceId: Int) {
+            com.armsx2.input.SonyPadLayout.forget(deviceId)
+        }
+        override fun onInputDeviceChanged(deviceId: Int) {
+            com.armsx2.input.SonyPadLayout.forget(deviceId)
+        }
         override fun onInputDeviceRemoved(deviceId: Int) {
+            com.armsx2.input.SonyPadLayout.forget(deviceId, removed = true)
             com.armsx2.input.PadRouter.forgetDevice(deviceId)
         }
     }
@@ -6009,6 +6095,15 @@ open class MainActivityRuntime : ComponentActivity() {
     }
 
     private fun handleExternalLaunchIntent(intent: Intent?) {
+        // A restart RestartActivity made because the last game would not stop: boot the game the
+        // player picked, exactly as the core was asked to boot it before the restart.
+        intent?.getStringExtra(RestartActivity.EXTRA_BOOT)?.let { game ->
+            intent.removeExtra(RestartActivity.EXTRA_BOOT)
+            currentGame.value = null
+            pendingLaunchIsRestart = true
+            pendingExternalLaunch.value = game
+            return
+        }
         // An install another app asked for (issue #188), which carries no game. Taken first so
         // nothing below can read it as a launch.
         if (com.armsx2.packages.ExternalInstall.accept(intent)) return

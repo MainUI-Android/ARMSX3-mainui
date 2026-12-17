@@ -245,6 +245,7 @@ namespace vk
 		u32 m_graphics_queue_family = 0;
 		u32 m_present_queue_family = 0;
 		u32 m_transfer_queue_family = 0;
+		u32 m_transfer_queue_index = 0;
 
 		// GPU reset and recovery
 		mutable atomic_t<bool> m_is_lost = false;
@@ -333,6 +334,9 @@ namespace vk
 		bool get_depth_bounds_support() const { return pgpu->features.depthBounds != VK_FALSE; }
 		bool get_depth_clamp_support() const { return pgpu->features.depthClamp != VK_FALSE; }
 		bool get_alpha_to_one_support() const { return pgpu->features.alphaToOne != VK_FALSE; }
+		// Multisampled storage images: what the compute MSAA colour conversions need. Turnip has none;
+		// without them the conversions run as draws (VKResolveHelper.cpp) and MSAA still works.
+		bool get_msaa_storage_support() const { return pgpu->features.shaderStorageImageMultisample != VK_FALSE && pgpu->features.shaderStorageImageWriteWithoutFormat != VK_FALSE; }
 		bool get_anisotropic_filtering_support() const { return pgpu->features.samplerAnisotropy != VK_FALSE; }
 		bool get_wide_lines_support() const { return pgpu->features.wideLines != VK_FALSE; }
 		bool get_conditional_render_support() const { return pgpu->optional_features_support.conditional_rendering; }
@@ -375,6 +379,15 @@ namespace vk
 		u32 get_graphics_queue_family() const { return m_graphics_queue_family; }
 		u32 get_present_queue_family() const { return m_graphics_queue_family; }
 		u32 get_transfer_queue_family() const { return m_transfer_queue_family; }
+		u32 get_transfer_queue_index() const { return m_transfer_queue_index; }
+
+		// The transfer queue is a second queue of the graphics family (no separate transfer+compute
+		// family, but the graphics family has more than one queue). Both queues then share layouts,
+		// ownership and per-family resources, so callers must not treat them as two families.
+		bool transfer_queue_is_spare_graphics_queue() const
+		{
+			return m_transfer_queue_family == m_graphics_queue_family && m_transfer_queue != m_graphics_queue;
+		}
 
 		mem_allocator_base* get_allocator() const { return m_allocator.get(); }
 

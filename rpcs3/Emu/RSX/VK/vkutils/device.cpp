@@ -859,7 +859,11 @@ namespace vk
 			constexpr u64 floor_bytes = 1024 * mb;
 			constexpr u64 ceiling_bytes = 2560 * mb;
 
-			const u64 avail = utils::get_avail_memory();
+			// The memory reading returned 0 on Android until the compile work fixed it, so every
+			// game has run its caches on the 1 GB floor. Kept there: raising the RSX caches is a
+			// separate change with its own test, not a side effect of a PPU compile fix.
+			constexpr bool use_reading = false;
+			const u64 avail = use_reading ? utils::get_avail_memory() : 0;
 			if (!avail)
 			{
 				return floor_bytes;
@@ -963,6 +967,7 @@ namespace vk
 		m_graphics_queue_family = graphics_queue_idx;
 		m_present_queue_family = present_queue_idx;
 		m_transfer_queue_family = transfer_queue_idx;
+		m_transfer_queue_index = transfer_queue_sub_index;
 
 		if (graphics_queue_idx != transfer_queue_idx)
 		{
@@ -1176,15 +1181,22 @@ namespace vk
 
 		if (!pgpu->features.shaderStorageImageMultisample || !pgpu->features.shaderStorageImageWriteWithoutFormat)
 		{
-			// Disable MSAA if any of these two features are unsupported
-			if (g_cfg.video.antialiasing_level != msaa_level::none)
+			// The compute colour conversions need both; without them they run as draws instead
+			// (VKResolveHelper.cpp), which needs per-sample shading. Turnip reports neither storage
+			// feature. Only a driver without sample-rate shading loses MSAA.
+			if (g_cfg.video.antialiasing_level != msaa_level::none && !pgpu->features.sampleRateShading)
 			{
 				rsx_log.error("Your GPU driver does not support some required MSAA features. MSAA will be disabled.");
 				g_cfg.video.antialiasing_level.set(msaa_level::none);
+				enabled_features.sampleRateShading = VK_FALSE;
+				enabled_features.alphaToOne = VK_FALSE;
+			}
+			else if (g_cfg.video.antialiasing_level != msaa_level::none)
+			{
+				rsx_log.warning("MSAA colour conversions run as draws: this driver has no multisampled storage images.");
+				enabled_features.alphaToOne = pgpu->features.alphaToOne;
 			}
 
-			enabled_features.sampleRateShading = VK_FALSE;
-			enabled_features.alphaToOne = VK_FALSE;
 			enabled_features.shaderStorageImageMultisample = VK_FALSE;
 			enabled_features.shaderStorageImageWriteWithoutFormat = VK_FALSE;
 		}

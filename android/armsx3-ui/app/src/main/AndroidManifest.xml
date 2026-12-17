@@ -31,8 +31,10 @@
          between packets (Android requires this permission for any Wi-Fi lock). -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
+    <!-- Android 10 only: on the github build this, with requestLegacyExternalStorage, is what All
+         files access is from Android 11 (ui/common/AllFilesAccess.kt). -->
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
-        android:maxSdkVersion="28"
+        android:maxSdkVersion="29"
         tools:ignore="ScopedStorage" />
 
     <!-- All-files access, so ARMSX3 can browse storage IN-APP (firmware, games)
@@ -219,6 +221,16 @@
             data without a type, and anything with a type (content:// data always has one, from
             its provider).
         -->
+        <!-- Restarts the app when the last game will not stop, then boots the next one. Its own
+             process so it outlives the app process it was started from. -->
+        <activity
+            android:name="com.armsx2.runtime.RestartActivity"
+            android:process=":restart"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <activity
             android:name="com.armsx2.packages.ExternalInstallActivity"
             android:exported="true"

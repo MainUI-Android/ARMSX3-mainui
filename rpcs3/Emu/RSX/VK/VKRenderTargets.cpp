@@ -331,6 +331,12 @@ namespace vk
 			VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
 			usage |= (this->info.usage & (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT));
 
+			if (!is_depth_surface() && vk::msaa_color_conversion_uses_draws())
+			{
+				// The colour conversions draw into it (VKResolveHelper.cpp)
+				usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+			}
+
 			resolve_surface.reset(new vk::drawable_surface_t(
 				*g_render_device,
 				g_render_device->get_memory_mapping().device_local,
@@ -353,6 +359,12 @@ namespace vk
 		return resolve_surface.get();
 	}
 
+	// MSAA colour conversions are a compute dispatch, or a draw on drivers without multisampled
+	// storage images (VKResolveHelper.cpp); these stages and accesses cover both.
+	static constexpr VkPipelineStageFlags convert_read_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+	static constexpr VkPipelineStageFlags convert_write_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+	static constexpr VkAccessFlags convert_write_access = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
 	// Resolve the planar MSAA data into a linear block
 	void render_target::resolve(vk::command_buffer& cmd)
 	{
@@ -368,7 +380,7 @@ namespace vk
 				cmd, this->value,
 				this->current_layout, VK_IMAGE_LAYOUT_GENERAL,
 				VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+				convert_read_stage,
 				VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
 				VK_ACCESS_SHADER_READ_BIT,
 				range);
@@ -378,9 +390,9 @@ namespace vk
 				cmd, resolve_surface->value,
 				resolve_surface->current_layout, VK_IMAGE_LAYOUT_GENERAL,
 				VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+				convert_write_stage,
 				VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT,
-				VK_ACCESS_SHADER_WRITE_BIT,
+				convert_write_access,
 				range);
 
 			this->current_layout = VK_IMAGE_LAYOUT_GENERAL;
@@ -399,7 +411,7 @@ namespace vk
 			vk::insert_image_memory_barrier(
 				cmd, this->value,
 				this->current_layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+				convert_read_stage,
 				VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
 				VK_ACCESS_SHADER_READ_BIT,
 				VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
@@ -408,9 +420,9 @@ namespace vk
 			vk::insert_image_memory_barrier(
 				cmd, resolve_surface->value,
 				VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
-				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+				convert_write_stage,
 				VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-				VK_ACCESS_SHADER_WRITE_BIT,
+				convert_write_access,
 				VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
 				range);
 
@@ -440,10 +452,10 @@ namespace vk
 			vk::insert_image_memory_barrier(
 				cmd, this->value,
 				this->current_layout, VK_IMAGE_LAYOUT_GENERAL,
-				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-				VK_ACCESS_SHADER_READ_BIT,
-				VK_ACCESS_SHADER_WRITE_BIT,
+				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+				convert_write_stage,
+				VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+				convert_write_access,
 				range);
 
 			// This is the source; finish writing before reading
@@ -451,7 +463,7 @@ namespace vk
 				cmd, resolve_surface->value,
 				resolve_surface->current_layout, VK_IMAGE_LAYOUT_GENERAL,
 				VK_PIPELINE_STAGE_TRANSFER_BIT,
-				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+				convert_read_stage,
 				VK_ACCESS_TRANSFER_WRITE_BIT,
 				VK_ACCESS_SHADER_READ_BIT,
 				range);
@@ -472,16 +484,16 @@ namespace vk
 			vk::insert_image_memory_barrier(
 				cmd, this->value,
 				this->current_layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+				convert_write_stage,
 				VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-				VK_ACCESS_SHADER_WRITE_BIT,
+				convert_write_access,
 				VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT,
 				range);
 
 			vk::insert_image_memory_barrier(
 				cmd, resolve_surface->value,
 				VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
-				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+				convert_read_stage,
 				VK_PIPELINE_STAGE_TRANSFER_BIT,
 				VK_ACCESS_SHADER_READ_BIT,
 				VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -1332,6 +1344,18 @@ namespace vk
 		vk::image* target_image = (samples() > 1) ? get_resolve_target_safe(cmd) : this;
 		vk::blitter hw_blitter;
 		const auto dst_bpp = get_bpp();
+
+		// Resolve sources whose pending inheritance would advance their tag, so the sort below sees final tags.
+		for (auto& section : old_contents)
+		{
+			auto src_texture = static_cast<vk::render_target*>(section.source);
+			if (!src_texture->has_newer_old_contents<vk::render_target>())
+			{
+				continue;
+			}
+
+			src_texture->memory_barrier(cmd, rsx::surface_access::transfer_read);
+		}
 
 		unsigned first = prepare_rw_barrier_for_transfer(this);
 		const bool accept_all = (last_use_tag && test());

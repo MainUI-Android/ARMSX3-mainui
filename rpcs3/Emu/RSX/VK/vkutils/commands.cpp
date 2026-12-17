@@ -3,16 +3,18 @@
 #include "shared.h"
 #include "sync.h"
 #include "util/logs.hpp"
+#include "util/atomic.hpp"
 
 namespace vk
 {
 	// This queue flushing method to be implemented by the backend as behavior depends on config
 	void queue_submit(const queue_submit_t& submit_info, VkBool32 flush);
 
-	void command_pool::create(vk::render_device& dev, u32 queue_family_id)
+	void command_pool::create(vk::render_device& dev, u32 queue_family_id, u32 queue_index_in_family)
 	{
 		owner = &dev;
 		queue_family = queue_family_id;
+		queue_index = queue_index_in_family;
 
 		VkCommandPoolCreateInfo infos = {};
 		infos.flags            = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT | VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -77,11 +79,19 @@ namespace vk
 		CHECK_RESULT(vkResetCommandBuffer(commands, 0));
 	}
 
+	static u64 next_graphics_state_epoch()
+	{
+		// Command buffers may record on more than one thread
+		static atomic_t<u64> s_epoch = 0;
+		return ++s_epoch;
+	}
+
 	void command_buffer::clear_state_cache()
 	{
 		m_bound_pipelines[0] = VK_NULL_HANDLE;
 		m_bound_pipelines[1] = VK_NULL_HANDLE;
 		m_bound_descriptor_sets[0] = VK_NULL_HANDLE;
+		m_graphics_state_epoch = next_graphics_state_epoch();
 	}
 
 	void command_buffer::begin()
@@ -157,6 +167,12 @@ namespace vk
 
 		cached = pipeline;
 		vkCmdBindPipeline(commands, bind_point, pipeline);
+
+		if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS)
+		{
+			// The new pipeline's static state replaces dynamic state set before it
+			m_graphics_state_epoch = next_graphics_state_epoch();
+		}
 	}
 
 	void command_buffer::bind_descriptor_sets(

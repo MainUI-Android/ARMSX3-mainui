@@ -2110,8 +2110,39 @@ static u64 spu_obj_cache_settings()
 		static_cast<u64>(g_cfg.core.spu_debug.get()) << 36
 #if defined(__ANDROID__) || (defined(__APPLE__) && defined(ARCH_ARM64))
 		| static_cast<u64>(g_cfg.core.spu_inline_interrupt_idioms.get()) << 37
+		| static_cast<u64>(spu_trust_enabled()) << 38
+		| static_cast<u64>(spu_safe_plus_enabled()) << 39
+		| static_cast<u64>(spu_safe_plus_recheck_enabled()) << 40
+		| static_cast<u64>(spu_insert_select_enabled()) << 41
+		| static_cast<u64>(spu_no_store_sink_enabled()) << 42
+		| static_cast<u64>(spu_spill_size_enabled()) << 43
 #endif
 		;
+}
+
+// SPU codegen switches measured with the offline harness (both in the object cache key above).
+// ARMSX3_SPU_INSERT_SELECT=0 / ARMSX3_SPU_NO_STORE_SINK=0 turn them off.
+bool spu_insert_select_enabled()
+{
+	static const bool s_on = [] { const char* v = std::getenv("ARMSX3_SPU_INSERT_SELECT"); return !(v && v[0] == '0'); }();
+	return s_on;
+}
+
+bool spu_no_store_sink_enabled()
+{
+	static const bool s_on = [] { const char* v = std::getenv("ARMSX3_SPU_NO_STORE_SINK"); return !(v && v[0] == '0'); }();
+	return s_on;
+}
+
+bool spu_spill_size_enabled()
+{
+	// Mirrors the ARMSX3_LLVM_SPILL_SIZE switch in Utilities/JITLLVM.cpp (spill placement for size, ARM64)
+#ifdef ARCH_ARM64
+	static const bool s_on = [] { const char* v = std::getenv("ARMSX3_LLVM_SPILL_SIZE"); return !(v && v[0] == '0'); }();
+	return s_on;
+#else
+	return false;
+#endif
 }
 
 const std::string& spu_runtime::get_obj_cache_path() const
@@ -2199,7 +2230,8 @@ spu_runtime::spu_runtime()
 		// absolute host address baked in as movz/movk immediates with no relocation covering them,
 		// so they fault as soon as a later process maps things elsewhere. Disabling the write is
 		// not enough on its own -- what is already on disk would still be read back.
-		constexpr u32 SPU_OBJ_CACHE_VERSION = 3;
+		// v4: Safe+ return chunks can compare their program and go on (ARMSX3_SPU_SAFE_PLUS_RECHECK).
+		constexpr u32 SPU_OBJ_CACHE_VERSION = 5;   // 5: code trust store check per quadword
 #if defined(__APPLE__) || defined(__ANDROID__)
 		// One big executable builds over 20000 objects; over the cap only the oldest go
 		constexpr usz SPU_OBJ_CACHE_MAX_FILES = 40000;
@@ -2289,7 +2321,14 @@ spu_runtime::spu_runtime()
 			(static_cast<u32>(g_cfg.core.spu_loop_detection.get())        << 6) |
 			(static_cast<u32>(g_cfg.core.mfc_debug.get())                 << 7) |
 			(static_cast<u32>(g_cfg.core.rsx_accurate_res_access.get())   << 8) |
-			(static_cast<u32>(g_cfg.savestate.compatible_mode.get())      << 9);
+			(static_cast<u32>(g_cfg.savestate.compatible_mode.get())      << 9) |
+			(static_cast<u32>(spu_trust_enabled())                        << 10) |
+			(static_cast<u32>(spu_safe_plus_enabled())                    << 11) |
+			(static_cast<u32>(spu_safe_plus_recheck_enabled())            << 12) |
+			(static_cast<u32>(spu_insert_select_enabled())                << 13) |
+			(static_cast<u32>(spu_no_store_sink_enabled())                << 14) |
+			(static_cast<u32>(spu_spill_size_enabled())                   << 15) |
+			(static_cast<u32>(spu_poll_park_enabled())                    << 16);
 		fold(flags);
 
 #ifdef __APPLE__
@@ -3714,6 +3753,27 @@ static bool spu_async_dispatch(spu_thread& spu, std::unique_ptr<spu_recompiler_b
 }
 
 #endif
+#if defined(ARCH_ARM64) && defined(__ANDROID__)
+// Direct-branch slot of a branch patchpoint: pp+4, the first of the three nops, 12 bytes before rip.
+// adr x21 at pp+0 has already set x21 = rip when it runs, so a `b target` there reaches the target
+// stub exactly as the ldr/br below it does, without the literal load and the indirect branch. NOP and
+// B are both on the ARMv8 list of instructions that may be swapped while other cores run them.
+static void spu_patchpoint_set_direct(u8* rip, u64 target)
+{
+	u8* const slot = rip - 12;
+	const s64 off = static_cast<s64>(target) - reinterpret_cast<s64>(slot);
+	u32 insn = 0xD503201F; // nop
+
+	if (target && !(off & 3) && off >= -(s64{1} << 27) && off < (s64{1} << 27))
+	{
+		insn = 0x14000000 | (static_cast<u32>(off >> 2) & 0x3ffffff);
+	}
+
+	atomic_storage<u32>::release(*reinterpret_cast<u32*>(slot), insn);
+	asmjit::VirtMem::flushInstructionCache(slot, 4);
+}
+#endif
+
 void spu_recompiler_base::dispatch(spu_thread& spu, void*, u8* rip)
 {
 	// If code verification failed from a patched patchpoint, clear it with a dispatcher jump
@@ -3756,6 +3816,10 @@ void spu_recompiler_base::dispatch(spu_thread& spu, void*, u8* rip)
 
 		const u64 target = reinterpret_cast<u64>(spu_runtime::tr_all);
 		std::memcpy(bytes + 8, &target, 8);
+#if defined(__ANDROID__)
+		// The direct slot still points at the stub that just failed: back to the literal path first
+		spu_patchpoint_set_direct(rip, 0);
+#endif
 #if defined(__APPLE__) && !TARGET_OS_IPHONE && !defined(ARCH_ARM64)
 		pthread_jit_write_protect_np(false);
 #endif
@@ -3979,6 +4043,9 @@ void spu_recompiler_base::branch(spu_thread& spu, void*, u8* rip)
 	// See the matching site above: real icache maintenance for the rewritten
 	// 16-byte branch site.
 	asmjit::VirtMem::flushInstructionCache(rip, 16);
+#if defined(__ANDROID__)
+	spu_patchpoint_set_direct(rip, reinterpret_cast<u64>(func));
+#endif
 #else
 #error "Unimplemented"
 #endif
@@ -4036,8 +4103,8 @@ void spu_recompiler_base::old_interpreter(spu_thread& spu, void* ls, u8* /*rip*/
 		}
 
 		const u32 op = *reinterpret_cast<const be_t<u32>*>(base + spu.pc);
-#ifdef __APPLE__
-		if (spu.interp_fallback && g_cfg.core.spu_block_size != spu_block_size_type::safe)
+#if defined(__APPLE__) || defined(__ANDROID__)
+		if (spu.interp_fallback && spu_ret_chunks())
 		{
 			switch (g_spu_itype.decode(op))
 			{
@@ -4981,7 +5048,7 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 					limit = std::min<u32>(limit, target);
 				}
 
-				if (!is_no_return && sl && g_cfg.core.spu_block_size != spu_block_size_type::safe)
+				if (!is_no_return && sl && spu_ret_chunks())
 				{
 					m_ret_info.set(pos / 4 + 1, true);
 					m_entry_info.set(pos / 4 + 1, true);
@@ -5219,7 +5286,7 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 
 			if (type == spu_itype::BI || sl || is_no_return)
 			{
-				if (type == spu_itype::BI || g_cfg.core.spu_block_size == spu_block_size_type::safe || is_no_return)
+				if (type == spu_itype::BI || !spu_ret_chunks() || is_no_return)
 				{
 					m_targets[pos];
 				}
@@ -5291,7 +5358,7 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 
 			m_targets[pos].push_back(target);
 
-			if (!is_no_return && g_cfg.core.spu_block_size != spu_block_size_type::safe)
+			if (!is_no_return && spu_ret_chunks())
 			{
 				m_ret_info.set(pos / 4 + 1, true);
 				m_entry_info.set(pos / 4 + 1, true);
@@ -7573,7 +7640,7 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 
 				auto& block = infos[bpc];
 
-				if (bpc == entry_point || (g_cfg.core.spu_block_size != spu_block_size_type::safe && (m_ret_info[bpc / 4] || m_entry_info[bpc / 4])))
+				if (bpc == entry_point || (spu_ret_chunks() && (m_ret_info[bpc / 4] || m_entry_info[bpc / 4])))
 				{
 					// Do not allow value passthrough
 					for (reg_state_t& f : block->start_reg_state)
@@ -8020,7 +8087,7 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 			continue;
 		}
 
-		if (g_cfg.core.spu_block_size != spu_block_size_type::safe && (m_ret_info[pos / 4] || m_entry_info[pos / 4] || pos == entry_point))
+		if (spu_ret_chunks() && (m_ret_info[pos / 4] || m_entry_info[pos / 4] || pos == entry_point))
 		{
 			ensure(bpc == pos);
 

@@ -68,6 +68,11 @@
 #include "util/v128.hpp"
 #include "util/simd.hpp"
 #include "util/sysinfo.hpp"
+
+#ifdef __ANDROID__
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #include "util/fnv_hash.hpp"
 #include "util/cctype.hpp"
 
@@ -4645,6 +4650,11 @@ struct jit_core_allocator
 	// of memory waits for this to fall to itself, so the retry really does run alone.
 	atomic_t<u32> compiling{0};
 
+	// Held by the part carrying the symbol resolver while it compiles (Android). Those parts are the
+	// biggest a module has (about 430 MB on the real XMB's main module, against 250 MB at most for any
+	// other), and they queue first, so without this a big module started all of them at once.
+	atomic_t<u32> resolver_claim{0};
+
 	// Enough left for the emulator plus a single worker. Below that, running two workers is
 	// how the process gets killed rather than how it finishes sooner.
 	static bool memory_is_tight()
@@ -4687,13 +4697,54 @@ struct jit_core_allocator
 	}
 #endif
 
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__ANDROID__)
 	// As many modules compile at once as fit in what jetsam allows, with a reserve kept spare.
 	// With the resolver parts alone any other part costs about 150 MiB, so a 4 GB device can run two.
+#ifdef __APPLE__
 	const u64 compile_reserve = (utils::low_memory_device() ? 768ull : 1024ull) << 20;
 	const u64 compile_size = (utils::low_memory_device() ? 200ull : 450ull) << 20;
+#else
+	// Android, the same scheme against MemAvailable. A bigger reserve than iOS: the reading counts
+	// page cache the system gives back slowly, and the emulator grows while the game loads.
+	const u64 compile_reserve = 1536ull << 20;
+	const u64 compile_size = 450ull << 20;
+#endif
 
 	atomic_t<u32> logged_allowed{0};
+
+#ifdef __ANDROID__
+	// Memory regions (mappings) this process holds now: the lines of /proc/self/maps. 0 if unreadable.
+	static u32 count_mappings()
+	{
+		const int fd = ::open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+
+		if (fd < 0)
+		{
+			return 0;
+		}
+
+		u32 lines = 0;
+		char buf[65536];
+
+		for (ssize_t n; (n = ::read(fd, buf, sizeof(buf))) > 0;)
+		{
+			lines += static_cast<u32>(std::count(buf, buf + n, '\n'));
+		}
+
+		::close(fd);
+		return lines;
+	}
+
+	// The real XMB's main module (8 parts at once on an Odin 3, 12-15) died with 3.3 GB still free:
+	// Android caps a process at 65,530 mappings, and the allocator's pool for one small block size
+	// ran out, so every further block of that size became a mapping of its own plus a guard. 6,800
+	// mappings went to 64,882 in 20 seconds and every thread's next allocation failed at once.
+	// Normal play holds 5,000 to 12,000. Past the first mark no second module starts; past the
+	// second, nothing new starts until those running have finished and given theirs back.
+	static constexpr u32 c_mappings_one_at_a_time = 24000;
+	static constexpr u32 c_mappings_wait = 40000;
+	atomic_t<bool> logged_mappings{false};
+#endif
 
 	u32 allowed_compiles(u64 avail) const
 	{
@@ -4714,7 +4765,25 @@ struct jit_core_allocator
 		for (u32 i = 0; i < 6000 && !Emu.IsStopped(); i++)
 		{
 			const u64 avail = utils::get_avail_memory();
-			const u32 allowed = allowed_compiles(avail);
+			u32 allowed = allowed_compiles(avail);
+
+#ifdef __ANDROID__
+			if (const u32 maps = count_mappings(); maps >= c_mappings_one_at_a_time)
+			{
+				if (!logged_mappings.exchange(true))
+				{
+					ppu_log.warning("LLVM: %u memory mappings held (Android allows 65530), compiling %s", maps, maps >= c_mappings_wait ? "nothing new until running modules finish" : "one module at a time");
+				}
+
+				if (maps >= c_mappings_wait && compiling)
+				{
+					std::this_thread::sleep_for(std::chrono::milliseconds(100));
+					continue;
+				}
+
+				allowed = 1;
+			}
+#endif
 
 			if (logged_allowed.exchange(allowed) != allowed)
 			{
@@ -4790,7 +4859,12 @@ struct jit_core_allocator
 
 			const u64 spare = (avail_mem > emulator_reserve) ? avail_mem - emulator_reserve : 0;
 			const s32 by_memory = static_cast<s32>(spare / per_worker);
-			return static_cast<s16>(std::max<s32>(1, std::min<s32>(by_cores, by_memory)));
+
+			// Every core gets a worker; take_compile_slot() decides per module from the memory
+			// free at that moment, as on iOS. The fixed 1.5 GB per worker came from August, when each
+			// compile JIT kept 768 MiB of address space reserved (fixed 72c5a0c2e).
+			ppu_log.notice("LLVM: %d compile workers (%d by the old memory rule, %u MB available)", by_cores, std::max<s32>(1, std::min<s32>(by_cores, by_memory)), avail_mem >> 20);
+			return static_cast<s16>(by_cores);
 		}
 
 		if (const u64 total_mem = utils::get_total_memory())
@@ -6347,6 +6421,16 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 		constexpr u64 c_resolver_bytes_per_func = 5120;
 		constexpr u64 c_funcs_per_module = 4000;
 
+		// Android stays on 25, the group every release has compiled with. The group decides which
+		// objects exist, so sizing it from free memory at boot moved the boundaries from one boot
+		// to the next and recompiled the parts around them. It also made the resolver parts large
+		// enough to need compiling alone: on Web of Shadows two of them held seven other workers
+		// for 22 s of a 139 s compile.
+		if (true)
+		{
+			return 25;
+		}
+
 		const u64 avail_mem = utils::get_avail_memory();
 
 		if (!avail_mem)
@@ -6887,6 +6971,7 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 				arm64_codegen_v14,
 				arm64_llvm_early_cse,
 #endif
+				arm64_codegen_v15, // Android: GHC block hand-offs as tail calls (AArch64JIT.cpp)
 
 				__bitset_enum_max
 			};
@@ -6915,7 +7000,8 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 			if (g_cfg.core.ppu_llvm_early_cse)
 				settings += ppu_settings::arm64_llvm_early_cse;
 #else
-			settings += ppu_settings::arm64_codegen_v12;
+			// v15: block hand-offs became tail calls (AArch64JIT.cpp, LLVM mayTailCallThisCC).
+			settings += ppu_settings::arm64_codegen_v15;
 #endif
 #endif
 			if (g_cfg.core.use_accurate_dfma)
@@ -7245,11 +7331,17 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 							}
 						};
 
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__ANDROID__)
 						// iOS uses the graduated slots below instead of going alone below 2 GiB.
 						// A part with the symbol resolver declares every function in its JIT group, about
 						// 1 GiB on a large title against tens of MiB for any other part, so it goes alone.
+#ifdef __APPLE__
 						const bool resolver = part.jit_bounds && utils::get_avail_memory();
+#else
+						// Android keeps groups of 25 (above), so a resolver part is a few hundred MB, not
+						// 1 GiB: it takes a slot like any other part and only goes alone when memory is tight.
+						const bool resolver = part.jit_bounds && jit_core_allocator::memory_is_tight();
+#endif
 						const bool alone = allocator.out_of_memory_seen || resolver;
 
 						if (alone)
@@ -7274,13 +7366,45 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 							// the wait watches memory it is not allowed to influence.
 							jit_core_allocator::wait_for_memory();
 						}
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__ANDROID__)
 
 						// Modules that took a slot before the claim finish first, bounded at ~10 minutes.
 						for (u32 i = 0; alone && i < 6000 && allocator.compiling && !Emu.IsStopped(); i++)
 						{
 							std::this_thread::sleep_for(std::chrono::milliseconds(100));
 						}
+
+#ifdef __ANDROID__
+						// One resolver part at a time; other parts run beside it. Bounded like the claim above,
+						// so a holder that died inside LLVM costs a wait, not the session.
+						struct resolver_guard_t
+						{
+							atomic_t<u32>* owner = nullptr;
+
+							~resolver_guard_t()
+							{
+								if (owner)
+								{
+									owner->release(0);
+									owner->notify_one();
+								}
+							}
+						} resolver_turn;
+
+						if (part.jit_bounds && !alone)
+						{
+							for (u32 i = 0; i < 6000 && !Emu.IsStopped(); i++)
+							{
+								if (allocator.resolver_claim.compare_and_swap_test(0, 1))
+								{
+									resolver_turn.owner = &allocator.resolver_claim;
+									break;
+								}
+
+								allocator.resolver_claim.wait(1, atomic_wait_timeout{100'000'000});
+							}
+						}
+#endif
 
 						const bool slot_taken = !alone && allocator.take_compile_slot();
 
@@ -7297,7 +7421,7 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 						{
 							atomic_t<u32>& count;
 
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__ANDROID__)
 							compiling_guard_t(atomic_t<u32>& c, bool counted_already)
 								: count(c)
 							{
@@ -7318,7 +7442,7 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 							{
 								count--;
 							}
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__ANDROID__)
 						} counted(allocator.compiling, slot_taken);
 #else
 						} counted(allocator.compiling);

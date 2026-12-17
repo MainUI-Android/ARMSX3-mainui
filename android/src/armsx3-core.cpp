@@ -773,7 +773,12 @@ struct GraphicsFrame : GSFrameBase {
       const u64 now = get_system_time();
 
       m_frames_since_log++;
-      g_presented_frames.fetch_add(1, std::memory_order_relaxed);
+      // While the game is paused (the in-game menu, the sidebar) the core keeps presenting the
+      // last frame and the overlay, which are not the game's frames: counting them made the FPS
+      // jump while nothing ran.
+      if (!Emu.IsPaused()) {
+        g_presented_frames.fetch_add(1, std::memory_order_relaxed);
+      }
 
       if (!m_fps_window_start) {
         m_fps_window_start = now;
@@ -5439,8 +5444,13 @@ extern "C" int _armsx3_boot(std::string_view path_) {
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
 
+    // Booting over a half-stopped VM cannot work ("Game failed to start" with the app stuck until
+    // it was closed by hand). still_running tells the app to restart its process and boot this
+    // game there (RestartActivity). Seen with SSX, whose graphics thread ran out of video memory
+    // while stopping and died, leaving the stop hung clearing the renderer.
     if (!Emu.IsStopped(true)) {
-      armsx3_android.error("boot: previous VM did not stop in time, booting anyway");
+      armsx3_android.error("boot: previous VM did not stop in 10 s, asking the app to restart");
+      return static_cast<int>(game_boot_result::still_running);
     }
   }
 
@@ -7210,15 +7220,23 @@ extern "C" void _armsx3_setThermals(float cpu, float gpu, float battery, bool sh
   }
 }
 
-// Where the letterboxed image sits in a portrait window, plus the cutout inset to clear once
-// it is at the top. See rsx::apply_render_position, which ignores landscape windows.
-extern "C" void _armsx3_setRenderPosition(bool portraitTop, int topInset) {
+namespace rsx {
+extern atomic_t<u32> g_render_top_landscape;
+}
+
+// Where the letterboxed image sits: at the top of a portrait window (plus the cutout inset to
+// clear once it is there), and at the top of a landscape window taller than the game's aspect
+// (GitHub #403: foldables and tablets). See rsx::apply_render_position.
+extern "C" void _armsx3_setRenderPosition(bool portraitTop, int topInset, bool landscapeTop) {
   const u32 top = portraitTop ? 1 : 0;
   const u32 inset = topInset > 0 ? static_cast<u32>(topInset) : 0;
+  const u32 landscape = landscapeTop ? 1 : 0;
 
-  if (rsx::g_render_top_portrait != top || rsx::g_render_top_inset != inset) {
+  if (rsx::g_render_top_portrait != top || rsx::g_render_top_inset != inset ||
+      rsx::g_render_top_landscape != landscape) {
     rsx::g_render_top_portrait = top;
     rsx::g_render_top_inset = inset;
+    rsx::g_render_top_landscape = landscape;
     request_paused_redraw();
   }
 }

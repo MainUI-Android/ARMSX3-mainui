@@ -11,6 +11,7 @@
 #include "util/sysinfo.hpp"
 #include "NV47/HW/context.h"
 #include "rsx_profiler.h"
+#include "RSXReplay.h"
 
 #include "util/asm.hpp"
 
@@ -166,6 +167,16 @@ namespace rsx::parked_jump
 
 	early take_early(rsx::thread* rsx, u32 next_cmd, u32& jump)
 	{
+		// Ridge Racer 7 alone, like the rewrite rule in stood(): it is the one game shown to need the
+		// fetcher's run-ahead. Elsewhere the acquire waits and the run loop takes the JUMP after it,
+		// as upstream does. Pro Evolution Soccer 2013 (BLUS31029) took it 6 to 9 times a session and
+		// lost the GPU minutes later on two Turnip builds (Adreno 650, 12-12). Asked each time: a
+		// static would keep the first game's answer.
+		if (!is_ridge_racer_7())
+		{
+			return early::none;
+		}
+
 		auto& fifo = *rsx->fifo_ctrl;
 		const u32 put = rsx->ctrl->put & ~3u;
 
@@ -1211,6 +1222,9 @@ namespace rsx
 
 	void thread::run_FIFO()
 	{
+		// RSXReplay.h. Read once.
+		static const bool s_replay = rsx::replay::read_switch();
+
 		// Explicitly empty rather than default-initialised. read() can return without assigning:
 		// when a packet is still in flight it forwards to read_unsafe, which bails out leaving
 		// `data` untouched if the producer has not written the next word yet. The reg was then
@@ -1336,9 +1350,16 @@ namespace rsx
 					RSX_PROF_SCOPE(idle_fifo);
 
 #if defined(ARCH_ARM64)
-#if defined(__APPLE__) && TARGET_OS_IPHONE
-					// A WFE park counts as running, so iOS keeps this thread on a fast core, and a sleep gives the core back
+#if (defined(__APPLE__) && TARGET_OS_IPHONE) || defined(__ANDROID__)
+					// A WFE park counts as running, so iOS keeps this thread on a fast core, and a sleep gives the core back.
+					// Android: the event-stream park kept rsx::thread at ~95% of a core in The Last of Us while 97% of its
+					// loop was this wait. Only an idle that has already lasted 1 ms sleeps there (between frames, or a game
+					// that feeds the RSX slowly), so a PUT inside a busy frame is still caught by the WFE park below.
+#if defined(__ANDROID__)
+					constexpr u64 default_wfe_window_us = 1000;
+#else
 					constexpr u64 default_wfe_window_us = 30;
+#endif
 					constexpr std::chrono::microseconds block_sleep{50};
 
 					if (s_fifo_idle_spins >= 8 && get_system_time() - performance_counters.FIFO_idle_timestamp >= default_wfe_window_us)
@@ -1663,6 +1684,17 @@ namespace rsx
 				{
 					const u32 slot = rsx::prof::g_fifo_ring_pos++ % rsx::prof::fifo_ring_size;
 					rsx::prof::g_fifo_ring[slot] = { reg, value };
+				}
+
+				if (s_replay && !value_changed)
+				{
+					// RSXReplay.h: the handler is proven to do nothing for a value equal to the latch
+					if (const u8 skip = unchanged_write_skip[reg];
+						skip && (skip == unchanged_write_skip_always ||
+							!(m_ctx->textures.fragment_textures_volatile & (1u << (skip & 0xf)))))
+					{
+						continue;
+					}
 				}
 
 				// Splits the handler bodies out of fifo_decode, which is the enclosing scope of

@@ -13,16 +13,18 @@ namespace vk
 		vk::render_device* owner = nullptr;
 		VkCommandPool pool       = nullptr;
 		u32 queue_family         = 0;
+		u32 queue_index          = 0; // Which queue of the family this pool's buffers are submitted to
 
 	public:
 		command_pool()  = default;
 		~command_pool() = default;
 
-		void create(vk::render_device& dev, u32 queue_family);
+		void create(vk::render_device& dev, u32 queue_family, u32 queue_index = 0);
 		void destroy();
 
 		vk::render_device& get_owner() const;
 		u32 get_queue_family() const;
+		u32 get_queue_index() const { return queue_index; }
 
 		operator VkCommandPool() const;
 	};
@@ -75,6 +77,11 @@ namespace vk
 		mutable std::array<VkDescriptorSet, 2> m_bound_descriptor_sets {{ VK_NULL_HANDLE }};
 		mutable std::array<VkPipeline, 2> m_bound_pipelines{{ VK_NULL_HANDLE }};
 
+		// ARMSX3 (RSXReplay.h): renewed, from a counter shared by all command buffers, whenever this
+		// buffer starts recording or actually binds a graphics pipeline. Dynamic state recorded under
+		// one value still holds while the value is unchanged. 0 only before the first begin().
+		mutable u64 m_graphics_state_epoch = 0;
+
 		void clear_state_cache();
 
 	public:
@@ -117,7 +124,9 @@ namespace vk
 		// Properties
 		command_pool& get_command_pool() const { return *pool; }
 		u32 get_queue_family() const { return pool->get_queue_family(); }
+		u32 get_queue_index() const { return pool->get_queue_index(); }
 		bool is_recording() const { return is_open; }
+		u64 graphics_state_epoch() const { return m_graphics_state_epoch; }
 
 		void clear_flags() { flags = 0; }
 		void set_flag(command_buffer_data_flag flag) { flags |= flag; }

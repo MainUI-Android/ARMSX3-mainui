@@ -6,10 +6,12 @@
 #include "Emu/Cell/lv2/sys_rsx.h"
 #include "Emu/Cell/lv2/sys_memory.h"
 #include "Emu/RSX/RSXThread.h"
+#include "Emu/RSX/Core/RSXEngLock.hpp"
 
 #include "util/asm.hpp"
 
 #include <thread>
+#include <set>
 
 #include "Emu/RSX/NV47/HW/context_accessors.define.h"
 
@@ -103,11 +105,152 @@ namespace rsx
 		return fifo_stops;
 	}
 
+	namespace
+	{
+		// ARMSX3: (command index, memory state) pairs the replay leaves alone, because the GPU already
+		// drew that memory earlier in the same frame. A capture saves the bytes in guest memory when a
+		// command runs, and with Write Color Buffers those are the GPU's own image read back; writing
+		// them in again replaces a live render target with a copy of itself. Arkham City's 20:41 frame
+		// blits its scene target 0x9fc0000 down into the bloom chain while that target is still bound:
+		// the write landed on the bound target ("Cannot invalidate a currently bound render target!")
+		// and the GPU hung two seconds later, every replay.
+		std::set<std::pair<usz, u64>> s_gpu_drawn_blocks;
+
+		void find_gpu_drawn_blocks(const frame_capture_data& frame)
+		{
+			s_gpu_drawn_blocks.clear();
+
+			std::unordered_map<u64, const frame_capture_data::memory_block*> blocks;
+			for (const auto& [block, hash] : frame.memory_map)
+			{
+				blocks.emplace(hash, &block);
+			}
+
+			std::unordered_map<u64, usz> sizes;
+			for (const auto& [data, hash] : frame.memory_data_map)
+			{
+				sizes.emplace(hash, data.data.size());
+			}
+
+			std::vector<u32> r(0x10000 / 4);
+			for (u32 i = 0; i < r.size(); i++)
+			{
+				r[i] = frame.reg_state.registers[i];
+			}
+
+			// Local memory ranges [start, end) the GPU has drawn or blitted into so far this frame
+			std::vector<std::pair<u32, u32>> drawn;
+			const auto add = [&](u32 offset, u32 pitch, u32 rows)
+			{
+				if (pitch && rows)
+				{
+					drawn.emplace_back(offset, offset + pitch * rows);
+				}
+			};
+
+			u32 reg = 0, remaining = 0;
+			bool increment = true;
+
+			for (usz index = 0; index < frame.replay_commands.size(); index++)
+			{
+				const auto& rc = frame.replay_commands[index];
+
+				for (const u64 state : rc.memory_state)
+				{
+					const auto it = blocks.find(state);
+					if (it == blocks.end() || it->second->location != CELL_GCM_LOCATION_LOCAL)
+					{
+						continue;
+					}
+
+					const auto size = sizes.find(it->second->data_state);
+					const u32 start = it->second->offset;
+					const u32 end = start + static_cast<u32>(size == sizes.end() ? 0 : size->second);
+
+					if (std::any_of(drawn.begin(), drawn.end(), [&](const auto& d) { return start < d.second && d.first < end; }))
+					{
+						s_gpu_drawn_blocks.emplace(index, state);
+					}
+				}
+
+				if (remaining == 0)
+				{
+					const u32 header = rc.rsx_command.first;
+					if ((header & RSX_METHOD_NON_METHOD_CMD_MASK) && (header & RSX_METHOD_NON_INCREMENT_CMD_MASK) != RSX_METHOD_NON_INCREMENT_CMD)
+					{
+						continue;
+					}
+
+					remaining = (header >> 18) & 0x7ff;
+					reg = (header & 0xfffc) >> 2;
+					increment = (header & RSX_METHOD_NON_INCREMENT_CMD_MASK) != RSX_METHOD_NON_INCREMENT_CMD;
+
+					if (remaining == 0)
+					{
+						continue;
+					}
+				}
+
+				const u32 arg = rc.rsx_command.second;
+				if (reg < r.size())
+				{
+					r[reg] = arg;
+				}
+
+				if (reg == NV4097_SET_BEGIN_END && arg != 0)
+				{
+					const u32 clip_v = r[NV4097_SET_SURFACE_CLIP_VERTICAL];
+					const u32 rows = (clip_v >> 16) + (clip_v & 0xffff);
+					const u32 target = r[NV4097_SET_SURFACE_COLOR_TARGET];
+
+					if (target == 1 || target == 0x13 || target == 0x17 || target == 0x1f) add(r[NV4097_SET_SURFACE_COLOR_AOFFSET], r[NV4097_SET_SURFACE_PITCH_A], rows);
+					if (target == 2 || target == 0x13 || target == 0x17 || target == 0x1f) add(r[NV4097_SET_SURFACE_COLOR_BOFFSET], r[NV4097_SET_SURFACE_PITCH_B], rows);
+					if (target == 0x17 || target == 0x1f) add(r[NV4097_SET_SURFACE_COLOR_COFFSET], r[NV4097_SET_SURFACE_PITCH_C], rows);
+					if (target == 0x1f) add(r[NV4097_SET_SURFACE_COLOR_DOFFSET], r[NV4097_SET_SURFACE_PITCH_D], rows);
+					add(r[NV4097_SET_SURFACE_ZETA_OFFSET], r[NV4097_SET_SURFACE_PITCH_Z], rows);
+				}
+				else if (reg == NV3089_IMAGE_IN)
+				{
+					// A scaled blit writes its destination surface
+					add(r[NV3062_SET_OFFSET_DESTIN], r[NV3062_SET_PITCH] >> 16, (r[NV3089_IMAGE_OUT_POINT] >> 16) + (r[NV3089_IMAGE_OUT_SIZE] >> 16));
+				}
+
+				remaining--;
+				if (increment)
+				{
+					reg++;
+				}
+			}
+
+			if (!s_gpu_drawn_blocks.empty())
+			{
+				rsx_log.notice("Capture replay: %u memory writes left to what the GPU drew earlier in the frame", s_gpu_drawn_blocks.size());
+			}
+		}
+	}
+
 	void rsx_replay_thread::apply_frame_state(be_t<u32> context_id, const frame_capture_data::replay_command& replay_cmd)
 	{
+		const usz command_index = static_cast<usz>(&replay_cmd - frame->replay_commands.data());
+
+		// ARMSX3: the RSX thread holds still while the GPU's copies of these ranges are dropped below.
+		// The FIFO stop only means the commands were fetched; the last of them can still be running,
+		// and dropping a texture under a draw from this thread stalled the replay after its first
+		// second (vblank count stuck at 59, Arkham City 20:39 capture).
+		std::optional<rsx::eng_lock> rsx_held;
+		if (!replay_cmd.memory_state.empty())
+		{
+			rsx_held.emplace(get_current_renderer());
+		}
+
 		// apply memory needed for command
 		for (const auto& state : replay_cmd.memory_state)
 		{
+			if (s_gpu_drawn_blocks.contains({command_index, state}))
+			{
+				continue;
+			}
+
 			auto it = std::find_if(frame->memory_map.begin(), frame->memory_map.end(), FN(x.second == state));
 			if (it == frame->memory_map.end())
 				fmt::throw_exception("requested memory state for command not found in memory_map");
@@ -118,7 +261,41 @@ namespace rsx
 				fmt::throw_exception("requested memory data state for command not found in memory_data_map");
 
 			const auto& data_block = it_data->first;
-			std::memcpy(vm::base(get_address(get_current_renderer()->find_context(context_id), memblock.offset, memblock.location)), data_block.data.data(), data_block.data.size());
+			rsx::context* const ctx = get_current_renderer()->find_context(context_id);
+			const u32 addr = get_address(ctx, memblock.offset, memblock.location);
+
+			// ARMSX3: a block that already holds the captured bytes is left alone. The replay repeats
+			// the frame, and from the second pass on almost every block is unchanged; dropping it anyway
+			// threw away every texture made from it, so each pass uploaded the frame's textures again.
+			// Dead Island (BLUS30790) uploads more than its 256 MB ring holds per pass, and the old
+			// rings piled up until video memory ran out 14 s into the replay. Compared through the
+			// unprotected alias, so a page the texture cache protects is not faulted on.
+			if (!data_block.data.empty() &&
+				std::memcmp(vm::get_super_ptr(addr), data_block.data.data(), data_block.data.size()) == 0)
+			{
+				continue;
+			}
+
+			// ARMSX3: drop what the GPU holds for this range before writing it, without reading it
+			// back. The captured bytes replace the range either way, so a readback is wasted work;
+			// worse, a write into a protected surface made this replay thread flush it and wait on
+			// its DMA fence, which nothing submitted while the RSX thread sat idle at the FIFO stop:
+			// the wait timed out and the GPU was reported lost (Arkham City BLUS30538, 20:41
+			// capture, every replay).
+			if (!data_block.data.empty())
+			{
+				if (auto backend = get_current_renderer()->renderer())
+				{
+					// A write that skips the readback. Not "unmap": that cause keeps the pages protected
+					// because they are about to go away, and with nothing left to own the protection
+					// this thread then faulted on every page for 100 ms each until the fault guard
+					// gave up on it, which held the 20:39 replay on its first frame.
+					constexpr u32 write_without_readback = rsx::invalidation_cause::cause_is_write | rsx::invalidation_cause::cause_skips_flush;
+					backend->on_invalidate_memory_range(ctx, utils::address_range32::start_length(addr, ::size32(data_block.data)), rsx::invalidation_cause(write_without_readback));
+				}
+			}
+
+			std::memcpy(vm::base(addr), data_block.data.data(), data_block.data.size());
 		}
 
 		if (replay_cmd.display_buffer_state != 0 && replay_cmd.display_buffer_state != cs.display_buffer_hash)
@@ -176,6 +353,73 @@ namespace rsx
 	void rsx_replay_thread::cpu_task()
 	{
 		be_t<u32> context_id = allocate_context();
+
+		find_gpu_drawn_blocks(*frame);
+
+		// ARMSX3: show the image the frame drew, whichever display buffer its flip names. A capture
+		// holds one frame, but the game's flip can name a buffer drawn in an earlier frame (Arkham
+		// City draws into 0x4a0000 and its flip shows 0x840000, last frame's buffer); in the replay
+		// that buffer was never drawn, so the screen stayed black. The colour target the frame
+		// writes last is its finished image: when it is one of the display buffers, every display
+		// buffer is pointed at it, so any flip of this frame shows it.
+		{
+			u32 final_target = umax;
+			u32 reg = 0, remaining = 0;
+			bool increment = true;
+
+			for (const auto& rc : frame->replay_commands)
+			{
+				if (remaining == 0)
+				{
+					const u32 header = rc.rsx_command.first;
+					if ((header & RSX_METHOD_NON_METHOD_CMD_MASK) && (header & RSX_METHOD_NON_INCREMENT_CMD_MASK) != RSX_METHOD_NON_INCREMENT_CMD)
+					{
+						continue; // jumps, calls and returns carry no method arguments
+					}
+
+					remaining = (header >> 18) & 0x7ff;
+					reg = (header & 0xfffc) >> 2;
+					increment = (header & RSX_METHOD_NON_INCREMENT_CMD_MASK) != RSX_METHOD_NON_INCREMENT_CMD;
+
+					if (remaining == 0)
+					{
+						continue;
+					}
+				}
+
+				if (reg == NV4097_SET_SURFACE_COLOR_AOFFSET)
+				{
+					final_target = rc.rsx_command.second;
+				}
+
+				remaining--;
+				if (increment)
+				{
+					reg++;
+				}
+			}
+
+			for (auto& [state, hash] : frame->display_buffers_map)
+			{
+				auto& db = const_cast<frame_capture_data::display_buffers_state&>(state);
+				const u32 count = std::min<u32>(db.count, ::size32(db.buffers));
+				const bool drawn_into_one = std::any_of(db.buffers.begin(), db.buffers.begin() + count, [&](const auto& b) { return b.offset == final_target; });
+
+				if (!drawn_into_one)
+				{
+					continue;
+				}
+
+				for (u32 i = 0; i < count; ++i)
+				{
+					if (db.buffers[i].offset != final_target)
+					{
+						rsx_log.notice("Capture replay: display buffer %u shows the frame's image at 0x%x (was 0x%x)", i, final_target, db.buffers[i].offset);
+						db.buffers[i].offset = final_target;
+					}
+				}
+			}
+		}
 
 		auto fifo_stops = alloc_write_fifo(context_id);
 

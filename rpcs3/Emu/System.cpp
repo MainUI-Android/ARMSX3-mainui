@@ -81,6 +81,11 @@
 #include "llvm/Config/llvm-config.h"
 #endif
 
+namespace rsx::prof
+{
+	void wait_for_sampler_walk(); // rsx_profiler.cpp
+}
+
 LOG_CHANNEL(sys_log, "SYS");
 
 // Preallocate 32 MiB
@@ -1213,7 +1218,54 @@ bool Emulator::BootRsxCapture(const std::string& path)
 	m_ar.reset();
 
 	Init();
+
+	// ARMSX3: replay under the captured game's own settings. Init() loads the global config only,
+	// so a replay drew the game's frame without what its database entry or custom config turns on
+	// (Arkham City's sets Write Color Buffers, Write Depth Buffer and more), and that frame hung
+	// the GPU on its first occlusion query. Captures are named <serial>_<date>_capture.rrc, so the
+	// serial comes from the file name. A custom config wins over the database, as at a game boot.
+	{
+		const std::string name = path.substr(path.find_last_of("/\\") + 1);
+		const std::string serial = name.substr(0, name.find('_'));
+		const bool serial_shaped = serial.size() == 9 &&
+			std::all_of(serial.begin(), serial.begin() + 4, [](char c) { return c >= 'A' && c <= 'Z'; }) &&
+			std::all_of(serial.begin() + 4, serial.end(), [](char c) { return c >= '0' && c <= '9'; });
+
+		if (serial_shaped)
+		{
+			bool applied = false;
+
+			if (fs::file cfg_file{rpcs3::utils::get_custom_config_path(serial)})
+			{
+				applied = g_cfg.from_string(cfg_file.to_string());
+				sys_log.notice("Capture replay: %s the custom config of %s", applied ? "applied" : "could not apply", serial);
+			}
+
+			if (!applied && g_emu_callbacks.get_database_config)
+			{
+				if (const std::string db = g_emu_callbacks.get_database_config(serial); !db.empty())
+				{
+					applied = g_cfg.from_string(db);
+					sys_log.notice("Capture replay: %s the database config of %s", applied ? "applied" : "could not apply", serial);
+				}
+			}
+		}
+	}
+
 	g_cfg.video.disable_on_disk_shader_cache.set(true);
+
+#ifdef __ANDROID__
+	// A replay writes the capture's whole memory state back before its first frame, so every
+	// texture the frame uses is uploaded at once, where the game streamed them in over time.
+	// The texture upload ring only reclaims at a flip, so that first frame alone grew it past the
+	// 2048 MB cap that phones run games under, and the replay died on the next allocation (Arkham
+	// City, 150 MB capture). The cap is there to keep a game's long sessions in check; a replay
+	// is one frame on repeat, so give it 4096 MB when the device has the memory.
+	if (g_cfg.video.vk.vram_allocation_limit < 4096)
+	{
+		g_cfg.video.vk.vram_allocation_limit.set(4096);
+	}
+#endif
 
 	vm::init();
 	vm::reserve_map(vm::main, 0x10000, 0x1FFF0000, vm::page_64k_size);
@@ -4991,6 +5043,9 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 			cpu_thread::cleanup();
 
 			lv2_obj::cleanup();
+
+			// The RSX profiler's sampler may be walking the id maps reset frees.
+			rsx::prof::wait_for_sampler_walk();
 
 			g_fxo->reset();
 
