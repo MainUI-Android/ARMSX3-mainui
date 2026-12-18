@@ -31,6 +31,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Text
 import androidx.compose.runtime.mutableStateOf
@@ -2131,6 +2132,8 @@ open class MainActivityRuntime : ComponentActivity() {
      *  asset copy, EmuFolders setup, JIT test prelude — must run once
      *  per process. */
     private var emucoreInitDone = false
+    // Square's press opened a setting's description, so its release is swallowed too.
+    private var squareOpenedInfo = false
 
     /** Latch for the debug-build auto-boot-to-BIOS path. Fires once per
      *  process from kickoffEmucoreInit's tail so JIT tests finish first,
@@ -2576,6 +2579,9 @@ open class MainActivityRuntime : ComponentActivity() {
         com.armsx2.ui.theme.BootLogoPreferences.load()
         com.armsx2.BootIntro.load(applicationContext)
         com.armsx2.ui.ScreenPinning.load()
+        AynClocks.load()
+        TvMode.load()
+        AynClocks.restoreLeftover()
         com.armsx2.ui.theme.ToolbarPositionPreferences.load()
         com.armsx2.ui.theme.LibraryChromePreferences.load()
         com.armsx2.ui.home.LibraryScreensaver.load()
@@ -3119,6 +3125,25 @@ open class MainActivityRuntime : ComponentActivity() {
                             })
                     }
 
+                    // TV mode: the game is drawn on the TV, so the handheld shows black behind its
+                    // controls and menus instead of the last frame it drew.
+                    // It says where the game went, as the remote screen does when the whole app is on the TV.
+                    if (com.armsx2.runtime.TvMode.active.value) {
+                        Box(Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Color.Black)) {
+                            Column(
+                                Modifier.align(Alignment.Center).padding(horizontal = 48.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                Text("ARMSX3 is on your TV", fontSize = 22.sp, color = androidx.compose.ui.graphics.Color.White,
+                                    textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                                Text("Your controllers play there. Unplug the TV to bring ARMSX3 back.", fontSize = 15.sp,
+                                    color = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.67f),
+                                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                    modifier = Modifier.padding(top = 12.dp))
+                            }
+                        }
+                    }
+
                     if (eState.value == EmuState.STOPPED || eState.value == EmuState.RENDER_UNSUPPORTED || eState.value == EmuState.EMULATOR_UNSUPPORTED) {
                         Box(Modifier
                             .fillMaxSize()
@@ -3248,6 +3273,10 @@ open class MainActivityRuntime : ComponentActivity() {
     private var sonyKeyInFlight: KeyEvent? = null
     private var sonyMotionInFlight: MotionEvent? = null
 
+    private var psPassthrough = false
+    private var psDownAt = 0L
+    private val PS_HOLD_MS = 500L
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         // A DualSense or DualShock 4 that Android delivers out of the standard layout (Bluetooth on
         // phones whose kernel lacks the PlayStation driver: Circle and R1 as Button C / Z, every
@@ -3290,6 +3319,41 @@ open class MainActivityRuntime : ComponentActivity() {
                 KeyEvent.ACTION_UP -> heldKeys.remove(kc)
             }
         }
+        // The PS (or guide) button in a game: a tap opens the quick menu, so a player on the couch
+        // never needs the handheld; a hold sends the PS3's own PS button. Unless the player bound the
+        // PS button itself to a hotkey, which then keeps doing what they chose.
+        if (kc == KeyEvent.KEYCODE_BUTTON_MODE && !psPassthrough && event.repeatCount == 0) {
+            android.util.Log.i("ARMSX3", "PS button ${if (event.action == KeyEvent.ACTION_DOWN) "down" else "up"}: game ${eState.value}, " +
+                "bound to ${ControllerMappings.hotkeyFor(kc)}, on the TV ${TvMode.appOnTv}")
+        }
+        if (kc == KeyEvent.KEYCODE_BUTTON_MODE && !psPassthrough &&
+            (eState.value == EmuState.RUNNING || eState.value == EmuState.PAUSED) &&
+            ControllerMappings.hotkeyFor(kc) == null
+        ) {
+            when (event.action) {
+                KeyEvent.ACTION_DOWN -> if (event.repeatCount == 0) psDownAt = event.eventTime
+                KeyEvent.ACTION_UP -> {
+                    if (event.eventTime - psDownAt < PS_HOLD_MS) {
+                        InGameOverlay.toggle()
+                    } else {
+                        val press = KeyEvent(
+                            event.downTime, event.eventTime, KeyEvent.ACTION_DOWN, kc, 0,
+                            event.metaState, event.deviceId, event.scanCode, event.flags, event.source,
+                        )
+                        psPassthrough = true
+                        try { dispatchKeyEvent(press) } finally { psPassthrough = false }
+                        window.decorView.postDelayed({
+                            psPassthrough = true
+                            try { dispatchKeyEvent(KeyEvent.changeAction(press, KeyEvent.ACTION_UP)) } finally { psPassthrough = false }
+                        }, 120)
+                    }
+                }
+            }
+            return true
+        }
+        // On the TV, an unused PS press would fall back to Android's Home and leave ARMSX3 (the TV
+        // still showing it). Kept inside the app.
+        if (kc == KeyEvent.KEYCODE_BUTTON_MODE && !psPassthrough && TvMode.appOnTv) return true
         // The pad does nothing while XMB mode powers down: XMB mode is already off behind the black
         // and the intro, and the library there would take the presses (Cross would start the
         // highlighted game). After the held-key bookkeeping above, so the release of the Cross that
@@ -3373,6 +3437,20 @@ open class MainActivityRuntime : ComponentActivity() {
             // The event is already scanCode-rewritten at the top (Joy-Con code=0 → synthetic),
             // so Compose's binder and the in-game lookup both see the same real key.
             return super.dispatchKeyEvent(event)
+        }
+        // Square on a highlighted setting opens its full description: the "i" beside a setting is
+        // touch only, and the row itself shows three lines at most. Only when a setting row is
+        // highlighted and has one, so Square keeps every other job (the library's game settings,
+        // the pad in a game). Ported from ARMSX2.
+        if (kc == KeyEvent.KEYCODE_BUTTON_X && !com.armsx2.ui.settingshub.SettingsSearch.visible.value) {
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                if (event.repeatCount > 0 && squareOpenedInfo) return true
+                squareOpenedInfo = event.repeatCount == 0 && com.armsx2.ui.settings.SettingsControllerNav.openInfo()
+                if (squareOpenedInfo) return true
+            } else if (event.action == KeyEvent.ACTION_UP && squareOpenedInfo) {
+                squareOpenedInfo = false
+                return true
+            }
         }
         // L1/R1 flick between settings tabs (as the old Refresh UI did). Handled here, not in
         // Compose, because a shoulder button never reaches a Composable — the overlay nav
@@ -5915,6 +5993,9 @@ open class MainActivityRuntime : ComponentActivity() {
             "paused, finishing=$isFinishing, screen on=" +
                 (getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager)?.isInteractive,
         )
+        // A window TV mode replaced: it pauses after the new one on the TV has resumed, so the app
+        // is not leaving and the music, menus and game must carry on.
+        if (instance !== this || TvMode.isReplaced(this)) { super.onPause(); return }
         // Take the second-display panel down with the app. A Presentation is not torn down by the
         // activity stopping, so it otherwise stayed on the external screen while the user was off
         // doing something else (reported).
@@ -5975,6 +6056,8 @@ open class MainActivityRuntime : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         logLifecycle("started")
+        // Underclocking holds only while ARMSX3 is in front (AynClocks).
+        AynClocks.onForeground(this, true)
         runCatching { NativeApp.setAppBackgrounded(false) }
         com.armsx2.DiscordPresence.setForeground(true)
         com.armsx2.input.MicDevices.watch(applicationContext)
@@ -6022,6 +6105,11 @@ open class MainActivityRuntime : ComponentActivity() {
 
     override fun onStop() {
         logLifecycle("stopped, finishing=$isFinishing")
+        // A window TV mode replaced (the app now runs in a new one on the TV): the app is not
+        // going to the background, so nothing here applies.
+        if (instance !== this || TvMode.isReplaced(this)) { super.onStop(); return }
+        // Out of sight, so any underclock is lifted; onStart applies it again.
+        AynClocks.onForeground(this, false)
         onlineSessionWatch?.cancel()
         onlineSessionWatch = null
         runCatching { NativeApp.setAppBackgrounded(true) }
@@ -6033,6 +6121,7 @@ open class MainActivityRuntime : ComponentActivity() {
         super.onResume()
         logLifecycle("resumed")
         runCatching { com.armsx2.SecondScreen.setForeground(applicationContext, true) }
+        TvMode.refresh(this)
         // Woke from a real sleep (paired with the onPause sleep chime): play the wake chime + a brief
         // top-left "Welcome Back!". A plain background return never set wasAsleep, so this only fires
         // after an actual screen-off sleep.
@@ -6068,8 +6157,16 @@ open class MainActivityRuntime : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        // TV mode moving the app to the TV: nothing to launch.
+        if (intent.getBooleanExtra(TvMode.EXTRA_TV_MOVE, false)) return
         setIntent(intent)
         handleExternalLaunchIntent(intent)
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // Moving between the handheld and a TV arrives as a configuration change.
+        TvMode.refresh(this)
     }
 
     override fun onDestroy() {
@@ -6084,6 +6181,13 @@ open class MainActivityRuntime : ComponentActivity() {
             super.onDestroy()
             return
         }
+        // The window TV mode replaced: the app lives on in the new one, so no shutdown.
+        if (instance !== this || TvMode.isReplaced(this)) {
+            super.onDestroy()
+            return
+        }
+        // Any underclock ends with the app.
+        runCatching { AynClocks.restore() }
         // Real finish only — a configuration recreate must NOT tear the second-display panel
         // down (it would flicker away and rebuild on every rotation/density change).
         runCatching { com.armsx2.SecondScreen.release(applicationContext) }

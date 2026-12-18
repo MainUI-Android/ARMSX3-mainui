@@ -389,7 +389,12 @@ fun HomeScreen(
                 state.initialized && state.visibleGames.isNotEmpty()
             // The cover the pad is on, or none under touch: the index is 0 from the start, so the
             // first cover wore the highlight whether or not a controller was ever used.
-            val gridSelected = if (com.armsx2.ui.common.PadInput.active.value) state.selectedIndex else -1
+            // Only while the selector is in the grid: with it up in Recently Played (or the toolbar,
+            // or search) the grid's remembered game drew a second outline, so two games looked
+            // selected at once.
+            val gridSelected = if (com.armsx2.ui.common.PadInput.active.value && HomeInputController.zone.value == HomeZone.Grid) {
+                state.selectedIndex
+            } else -1
             LaunchedEffect(state.selectedIndex, state.visibleGames.size, state.layout, HomeInputController.zone.value) {
                 if (HomeInputController.zone.value != HomeZone.Grid) return@LaunchedEffect
                 // Don't follow (and thus don't scroll away from the top) until the user
@@ -537,24 +542,6 @@ fun HomeScreen(
                                 onScreensaverDelay = { screensaverDelay = true },
                                 onExitApp = { showExitConfirm = true },
                             )
-                            if (showExitConfirm) {
-                                AlertDialog(
-                                    onDismissRequest = { showExitConfirm = false },
-                                    title = { Text(str("games.exit.title")) },
-                                    text = { Text(str("games.exit.message")) },
-                                    confirmButton = {
-                                        TextButton(onClick = {
-                                            showExitConfirm = false
-                                            MainActivityRuntime.exitApp()
-                                        }) { Text(str("games.toolbar.exit")) }
-                                    },
-                                    dismissButton = {
-                                        TextButton(onClick = { showExitConfirm = false }) {
-                                            Text(str("action.cancel"))
-                                        }
-                                    },
-                                )
-                            }
                         }
                     },
                     horizontalPadding = 0.dp,
@@ -642,13 +629,27 @@ fun HomeScreen(
                                 )
                                 Spacer(Modifier.width(10.dp))
                                 val clearAll = { showClearRecentsConfirm = true }
+                                LaunchedEffect(Unit) { HomeInputController.setClearAll(clearAll) }
+                                // Its outline is the library selector's (Up from the Recently
+                                // Played row), not Compose focus's: Compose put focus on this, the
+                                // library's first focusable control, by itself, and its ring then
+                                // stayed on while the selector was somewhere else.
+                                val clearAllSelected = recentsSelected && HomeInputController.clearAllSelected.value
                                 Surface(
                                     onClick = clearAll,
-                                    modifier = Modifier.controllerFocusable(
-                                        controllerId = "home.recents.clearAll",
-                                        shape = RoundedCornerShape(12.dp),
-                                        onConfirm = clearAll,
-                                    ),
+                                    modifier = Modifier
+                                        .controllerFocusable(
+                                            controllerId = "home.recents.clearAll",
+                                            shape = RoundedCornerShape(12.dp),
+                                            onConfirm = clearAll,
+                                            ring = false,
+                                        )
+                                        .then(
+                                            if (clearAllSelected) Modifier
+                                                .border(3.dp, Color(0xFF3DA5FF).copy(alpha = 0.30f), RoundedCornerShape(12.dp))
+                                                .border(1.5.dp, Color(0xFF3DA5FF), RoundedCornerShape(12.dp))
+                                            else Modifier,
+                                        ),
                                     shape = RoundedCornerShape(12.dp),
                                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
                                 ) {
@@ -892,6 +893,23 @@ fun HomeScreen(
         // well would draw it twice, and a per-screen host is what made it invisible from
         // Settings (a nav destination that unmounts this screen).
     }
+    }
+
+    // Exit ARMSX3?, from the library's menu. An overlay for the reason below: as an AlertDialog a
+    // controller could not reach Cancel or Exit.
+    if (showExitConfirm) {
+        com.armsx2.ui.common.ConfirmOverlay(
+            title = str("games.exit.title"),
+            message = str("games.exit.message"),
+            confirmLabel = str("games.toolbar.exit"),
+            destructive = true,
+            idPrefix = "exit-app",
+            onConfirm = {
+                showExitConfirm = false
+                MainActivityRuntime.exitApp()
+            },
+            onDismiss = { showExitConfirm = false },
+        )
     }
 
     // Sits outside the grid so it draws over the whole library. Not an AlertDialog — a Compose
@@ -2573,6 +2591,11 @@ object HomeInputController {
     val zone = mutableStateOf(HomeZone.Grid)
     val toolbarIndex = mutableIntStateOf(0)
     val recentIndex = mutableIntStateOf(0)
+    /** The selector is on Recently Played's Clear All (Up from its row) rather than a game. */
+    val clearAllSelected = mutableStateOf(false)
+    private var clearAllAction: (() -> Unit)? = null
+
+    fun setClearAll(action: () -> Unit) { clearAllAction = action }
     private var toolbarActions: List<() -> Unit> = emptyList()
     private var recentCount = 0
     private var recentLauncher: ((Int) -> Unit)? = null
@@ -2663,6 +2686,7 @@ object HomeInputController {
         val beforeZone = zone.value
         val beforeToolbar = toolbarIndex.intValue
         val beforeRecent = recentIndex.intValue
+        val beforeClearAll = clearAllSelected.value
         val beforeSel = viewModel.state.value.selectedIndex
         when (zone.value) {
             HomeZone.Toolbar -> when {
@@ -2685,7 +2709,22 @@ object HomeInputController {
                 dy < 0 -> if (toolbarActions.isNotEmpty()) zone.value = HomeZone.Toolbar
                 dy > 0 -> zone.value = if (recentCount > 0) HomeZone.Recents else HomeZone.Grid
             }
-            HomeZone.Recents -> when {
+            // Clear All sits above the row: Up from a game reaches it, Down goes back.
+            HomeZone.Recents -> if (clearAllSelected.value) when {
+                dy > 0 -> clearAllSelected.value = false
+                dy < 0 -> {
+                    val above = when {
+                        searchAvailable && !toolbarAtBottom -> HomeZone.Search
+                        !toolbarAtBottom && toolbarActions.isNotEmpty() -> HomeZone.Toolbar
+                        else -> HomeZone.Recents
+                    }
+                    if (above != HomeZone.Recents) {
+                        clearAllSelected.value = false
+                        zone.value = above
+                    }
+                }
+            } else when {
+                dy < 0 && clearAllAction != null -> clearAllSelected.value = true
                 dy < 0 -> zone.value = when {
                     searchAvailable && !toolbarAtBottom -> HomeZone.Search
                     !toolbarAtBottom && toolbarActions.isNotEmpty() -> HomeZone.Toolbar
@@ -2701,11 +2740,15 @@ object HomeInputController {
                 // row → step into the chrome above. This "move-then-check" is robust to
                 // the exact per-row count (shelf/grid), unlike a selectedIndex<columns
                 // guess — which is why Recently Played was being skipped in shelf view.
+                // On the top row (any game in it, not only the first) Up goes to the chrome above.
+                // It used to move first and only climb when nothing moved, but from the top row's
+                // second game the move was clamped to the first game, so the selector slid left
+                // instead of reaching Recently Played.
                 dy < 0 -> {
-                    val before = viewModel.state.value.selectedIndex
-                    viewModel.moveSelection(-columns)
-                    if (viewModel.state.value.selectedIndex == before && zoneAboveGrid() != HomeZone.Grid) {
-                        zone.value = zoneAboveGrid()
+                    if (viewModel.state.value.selectedIndex < columns) {
+                        if (zoneAboveGrid() != HomeZone.Grid) zone.value = zoneAboveGrid()
+                    } else {
+                        viewModel.moveSelection(-columns)
                     }
                 }
                 // Down: climb a row; if it didn't move we're on the last row → step into
@@ -2720,8 +2763,11 @@ object HomeInputController {
                 }
             }
         }
+        // Coming into the Recently Played zone lands on its games, not on Clear All.
+        if (zone.value != HomeZone.Recents || beforeZone != HomeZone.Recents) clearAllSelected.value = false
         if (zone.value != beforeZone || toolbarIndex.intValue != beforeToolbar ||
-            recentIndex.intValue != beforeRecent || viewModel.state.value.selectedIndex != beforeSel
+            recentIndex.intValue != beforeRecent || clearAllSelected.value != beforeClearAll ||
+            viewModel.state.value.selectedIndex != beforeSel
         ) com.armsx2.MenuSfx.play(com.armsx2.MenuSfx.Event.NAV)
         return true
     }
@@ -2736,7 +2782,7 @@ object HomeInputController {
         when (zone.value) {
             HomeZone.Toolbar -> toolbarActions.getOrNull(toolbarIndex.intValue)?.invoke()
             HomeZone.Search -> searchConfirm?.invoke()
-            HomeZone.Recents -> recentLauncher?.invoke(recentIndex.intValue)
+            HomeZone.Recents -> if (clearAllSelected.value) clearAllAction?.invoke() else recentLauncher?.invoke(recentIndex.intValue)
             HomeZone.Grid -> {
                 val game = viewModel.selectedGame() ?: return false
                 viewModel.launch(game)

@@ -18,6 +18,7 @@
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
     <uses-permission android:name="archos.permission.FULLSCREEN.FULL" />
     <!-- Cover artwork can be loaded from the configured remote artwork source. -->
+    <uses-permission android:name="android.permission.REORDER_TASKS" />
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- Remote play: finding hosts on the same Wi-Fi (DNS-SD). Some drivers drop the multicast
          replies unless an app holds a multicast lock. -->
@@ -162,7 +163,7 @@
         <activity
             android:name=".Main"
             android:launchMode="singleTop"
-            android:configChanges="keyboard|keyboardHidden|orientation|screenLayout|uiMode|screenSize|smallestScreenSize|density"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenLayout|uiMode|screenSize|smallestScreenSize|density|colorMode|touchscreen|navigation"
             android:hardwareAccelerated="true"
             android:exported="true"
             android:resizeableActivity="true">
@@ -223,6 +224,16 @@
         -->
         <!-- Restarts the app when the last game will not stop, then boots the next one. Its own
              process so it outlives the app process it was started from. -->
+        <!-- TV mode: the handheld's screen while ARMSX3 is on a TV; passes the pads on. -->
+        <activity
+            android:name="com.armsx2.runtime.TvRemoteActivity"
+            android:launchMode="singleTask"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:taskAffinity="com.armsx3.tvremote"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenLayout|uiMode|screenSize|smallestScreenSize|density|navigation"
+            android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen" />
+
         <activity
             android:name="com.armsx2.runtime.RestartActivity"
             android:process=":restart"

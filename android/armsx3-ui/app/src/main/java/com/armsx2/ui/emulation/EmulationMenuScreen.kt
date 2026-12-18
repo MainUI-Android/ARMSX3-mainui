@@ -1056,6 +1056,16 @@ private fun OnScreenCard(state: EmulationMenuUiState, viewModel: EmulationMenuVi
             com.armsx2.ui.InGameOverlay.setOsdMode(osdModes[next])
         }
         Spacer(Modifier.height(6.dp))
+        // Underclocking's notices are on-screen messages, so their switch stays here; the setting
+        // itself is in Performance, above frame generation.
+        if (com.armsx2.runtime.AynClocks.supported) {
+            MenuSwitchRow(
+                str("underclock.notices.label"),
+                com.armsx2.runtime.AynClocks.notices.value,
+                description = str("underclock.notices.desc"),
+            ) { com.armsx2.runtime.AynClocks.setNotices(it) }
+            Spacer(Modifier.height(6.dp))
+        }
     // Removed: PS2 GS download mode.
         Spacer(Modifier.height(6.dp))
         // Removed: fast-forward speed. Speed control is PCSX2's -- speedhackLimitermode is an
@@ -1430,7 +1440,11 @@ private fun GraphicsPaneRest(settings: com.armsx2.config.Settings, viewModel: Em
         // GPU Turbo in-game: the whole point is A/B-ing it against a scene that is actually
         // stuttering, which is impossible if you have to quit to Settings to flip it. Applied
         // live, not just at the next renderer start.
-        MenuSwitchRow(str("renderer.gpuTurbo.label"), settings.ps3.gpuTurbo) { v ->
+        MenuSwitchRow(
+            str("renderer.gpuTurbo.label"),
+            settings.ps3.gpuTurbo,
+            description = if (com.armsx2.runtime.AynClocks.capping()) str("underclock.turboNote") else null,
+        ) { v ->
             viewModel.updateSettings { it.copy(ps3 = it.ps3.copy(gpuTurbo = v)) }
             runCatching { com.armsx3.core.ARMSX3.instance.setGpuTurbo(v) }
         }
@@ -1583,6 +1597,8 @@ private fun PerformancePane(state: EmulationMenuUiState, viewModel: EmulationMen
     // Removed: PS2 wait-loop detection.
     // The PS3's processors, not the PS2's. EE/IOP/VU0/VU1/Fastmem are PCSX2
     // recompiler toggles for silicon that does not exist here.
+    // Underclocking, above frame generation (both change how the game runs on this device).
+    UnderclockCard()
     // Frame generation first: it is the one setting here that changes the framerate rather than
     // how fast the emulator runs. ZeroFG's card is in every build; the experimental one only in the github build.
     ZeroFgCard(settings, viewModel)

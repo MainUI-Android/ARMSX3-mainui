@@ -15,6 +15,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.animateScrollBy
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
 import com.armsx2.ui.common.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -222,12 +227,7 @@ fun UpdaterEntry() {
             onDismissRequest = { state = UpdateState.Idle },
             title = { Text("${str("update.available")}  ${avail.version}") },
             text = {
-                Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState())) {
-                    Text(
-                        avail.notes.ifBlank { str("update.notesUnavailable") },
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                }
+                UpdateNotes(avail.notes, 320.dp)
             },
             confirmButton = {
                 TextButton(onClick = {
@@ -259,19 +259,35 @@ fun UpdaterEntry() {
  * ONLY if a newer release exists — no "up to date" popup, no noise on every boot. Reuses the exact
  * check/download/install path as the manual button.
  */
+/**
+ * The launch check, once per run and outside any window: TV mode opens ARMSX3 anew on the TV (and
+ * again back on the handheld) and closes the window it started in, which would cancel a check
+ * running in that window's composition, and a check in each new window would offer the update
+ * again. The offer shows in whichever window is up. From ARMSX2.
+ */
+private object LaunchCheck {
+    var started = false
+    val state = mutableStateOf<UpdateState>(UpdateState.Idle)
+    val scope = kotlinx.coroutines.MainScope()
+}
+
 @Composable
 fun AutoUpdateGate() {
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val scope = rememberCoroutineScope()
-    var state by remember { mutableStateOf<UpdateState>(UpdateState.Idle) }
+    var state by LaunchCheck.state
     val checkFailedPrefix = str("update.checkFailed")
     val downloadFailedPrefix = str("update.downloadFailed")
 
     LaunchedEffect(Unit) {
+        if (LaunchCheck.started) return@LaunchedEffect
+        LaunchCheck.started = true
         if (MainActivityRuntime.prefs.getBoolean("update.checkOnLaunch", false)) {
-            val result = checkForUpdate(checkFailedPrefix)
-            if (result is UpdateState.Available) state = result  // stay silent on up-to-date / errors
+            LaunchCheck.scope.launch {
+                val result = checkForUpdate(checkFailedPrefix)
+                if (result is UpdateState.Available) LaunchCheck.state.value = result  // stay silent on up-to-date / errors
+            }
         }
     }
 
@@ -305,9 +321,7 @@ fun AutoUpdateGate() {
             },
             text = {
                 when (val cur = state) {
-                    is UpdateState.Available -> Column(Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState())) {
-                        Text(cur.notes.ifBlank { str("update.notesUnavailable") }, style = MaterialTheme.typography.bodySmall)
-                    }
+                    is UpdateState.Available -> UpdateNotes(cur.notes, 380.dp)
                     is UpdateState.Downloading -> Column {
                         Text("${cur.pct}%", style = MaterialTheme.typography.bodySmall)
                         Spacer(Modifier.height(6.dp))
@@ -578,5 +592,65 @@ private suspend fun downloadAndInstall(
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         context.startActivity(intent)
+    }
+}
+
+/**
+ * Release notes as text to read: the GitHub release body is Markdown with HTML in it (screenshots
+ * as <img> tags), which the dialogs showed as it was, link addresses and all. Ported from ARMSX2.
+ */
+internal fun readableNotes(raw: String): String = raw
+    .replace(Regex("(?s)<!--.*?-->"), "")
+    .replace(Regex("(?s)<[^>]*>"), "")
+    .replace(Regex("!\\[[^\\]]*]\\([^)]*\\)"), "")
+    .replace(Regex("\\[([^\\]]*)]\\([^)]*\\)"), "$1")
+    .replace(Regex("(?m)^\\s*https?://\\S+\\s*$"), "")
+    .replace(Regex("(?m)^#{1,6}\\s*"), "")
+    .replace("**", "").replace("__", "")
+    .replace(Regex("(?m)^\\s*[-*]\\s+"), "• ")
+    .replace(Regex("[ \\t]+\\n"), "\n")
+    .replace(Regex("\\n{3,}"), "\n\n")
+    .trim()
+
+/**
+ * The release notes in an update offer as the News page shows them: text, and the pictures in
+ * them. A controller reaches them with Up from the buttons and scrolls them with Up and Down;
+ * Down at their end goes back to the buttons. From ARMSX2.
+ */
+@Composable
+private fun UpdateNotes(notes: String, maxHeight: androidx.compose.ui.unit.Dp) {
+    val scroll = rememberScrollState()
+    val scope = rememberCoroutineScope()
+    val blocks = remember(notes) { com.armsx2.News.blocksFrom(notes) }
+    val none = str("update.notesUnavailable")
+    Column(
+        Modifier
+            .heightIn(max = maxHeight)
+            .onKeyEvent { e ->
+                if (e.type != androidx.compose.ui.input.key.KeyEventType.KeyDown) return@onKeyEvent false
+                val step = when (e.key) {
+                    androidx.compose.ui.input.key.Key.DirectionDown -> 1
+                    androidx.compose.ui.input.key.Key.DirectionUp -> -1
+                    else -> return@onKeyEvent false
+                }
+                if ((step > 0 && !scroll.canScrollForward) || (step < 0 && !scroll.canScrollBackward)) return@onKeyEvent false
+                scope.launch { scroll.animateScrollBy(step * 240f) }
+                true
+            }
+            .focusable()
+            .verticalScroll(scroll),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        if (blocks.isEmpty()) {
+            Text(readableNotes(notes).ifBlank { none }, style = MaterialTheme.typography.bodySmall)
+        }
+        blocks.forEach { block ->
+            when (block) {
+                is com.armsx2.News.Block.Text -> readableNotes(block.text).takeIf { it.isNotBlank() }?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall)
+                }
+                is com.armsx2.News.Block.Image -> com.armsx2.ui.news.NotePicture(block)
+            }
+        }
     }
 }
