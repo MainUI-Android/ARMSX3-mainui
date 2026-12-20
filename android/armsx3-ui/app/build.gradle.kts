@@ -36,8 +36,8 @@ android {
         // agree -- an APK that installs below its core's target is a dlopen failure at boot.
         minSdk = (project.findProperty("armsx3.minSdk") as String?)?.toInt() ?: 33
         targetSdk = 37
-        versionCode = System.getenv("MAINUI_VERSION_CODE")?.toIntOrNull() ?: 130
-        versionName = System.getenv("MAINUI_VERSION_NAME") ?: "1.9.4"
+        versionCode = System.getenv("MAINUI_VERSION_CODE")?.toIntOrNull() ?: 132
+        versionName = System.getenv("MAINUI_VERSION_NAME") ?: "1.9.5"
 
         // ARMSX2's UI reads these. STORAGE_ALL_FILES gates the all-files storage path in
         // onboarding; IN_APP_UPDATER gates the in-app GitHub-release updater.
@@ -51,7 +51,6 @@ android {
         buildConfigField("boolean", "STORAGE_ALL_FILES", "true")
         // (MainUI-Android build: off, MainUI updates it from MainUI-Android's releases.)
         buildConfigField("boolean", "IN_APP_UPDATER", "false")
-        buildConfigField("boolean", "FRAME_GENERATION", "true")
 
         // Whether this APK's core was compiled -march=armv8.2-a+dotprod+fp16 (the a11/a13/a15
         // builds). build-variants.sh passes it; anything built without it (a plain gradle build, the
@@ -107,7 +106,6 @@ android {
 
             buildConfigField("boolean", "STORAGE_ALL_FILES", "false")
             buildConfigField("boolean", "IN_APP_UPDATER", "false")
-            buildConfigField("boolean", "FRAME_GENERATION", "false")
 
             // Its own Discord sign-in scheme. With both builds installed, the Discord app handed
             // the sign-in result to the github copy, which claims the same default scheme and had
@@ -120,14 +118,8 @@ android {
             manifestPlaceholders["discordAuthScheme"] = "discord-1534624714989764829-play"
             buildConfigField("String", "DISCORD_AUTH_SCHEME", "\"discord-1534624714989764829-play\"")
 
-            // Frame generation is excluded by SOURCE SET, not by a packaging filter: a
-            // packaging block inside a flavor is not honoured and silently applied to both,
-            // which dropped the library from the github build too. libarmsx3_lsfg.so lives in
-            // src/github/jniLibs, so only that flavor bundles it.
-            //
-            // Excluding the file is the whole exclusion. The shim is dlopen'd by name, and the
-            // core already reports frame generation unavailable when the library is absent,
-            // which is the same path a device that cannot run it takes.
+            // Frame generation ships in both flavors: it is in the core, and its screens live in
+            // src/main. The shaders come from the player's own Lossless.dll, imported in the app.
         }
     }
 

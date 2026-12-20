@@ -25,6 +25,12 @@
    "textId": "llvm"
   },
   {
+   "name": "ARMSX2 Turnip (Mesa)",
+   "license": "MIT",
+   "notice": "The Vulkan driver ARMSX3 uses on Adreno GPUs, built into the app. Mesa's Turnip driver with the ARMSX2 changes, by bmdhacks: https://github.com/bmdhacks/armsx2-turnip",
+   "textId": "mit"
+  },
+  {
    "name": "FFmpeg",
    "license": "LGPL-2.1-or-later",
    "notice": "Copyright (c) the FFmpeg developers. Source code: https://ffmpeg.org",
@@ -1065,6 +1071,18 @@
    "name": "HYG star database",
    "license": "CC-BY-SA-4.0",
    "notice": "Star positions, brightness and colour for the Deep Space and Solar System visualizers, from HYG v4.0 by David Nash (astronexus): the night sky, and every star within 62 parsecs, repacked. https://github.com/astronexus/HYG-Database License: https://creativecommons.org/licenses/by-sa/4.0/"
+  },
+  {
+   "name": "lsfg-vk",
+   "license": "MIT",
+   "notice": "Frame generation, through Camille LaVey's implementation from the Eden Emulator Project.",
+   "text": "## MIT License\n\nCopyright (c) 2025 lsfg-vk\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE."
+  },
+  {
+   "name": "DXVK (DXBC translation)",
+   "license": "Zlib",
+   "notice": "Frame generation: translates the shaders in the player's own Lossless.dll.",
+   "text": "                  Copyright (c) 2017 Philip Rebohle\n                  Copyright (c) 2019 Joshua Ashton\n                  Copyright (c) 2019 Robin Kertels\n                  Copyright (c) 2023 Jeffrey Ellison\n\n                          zlib/libpng license\n\nThis software is provided 'as-is', without any express or implied\nwarranty. In no event will the authors be held liable for any damages\narising from the use of this software.\n\nPermission is granted to anyone to use this software for any purpose,\nincluding commercial applications, and to alter it and redistribute it\nfreely, subject to the following restrictions:\n\n– The origin of this software must not be misrepresented; you must not\n  claim that you wrote the original software. If you use this software\n  in a product, an acknowledgment in the product documentation would be\n  appreciated but is not required.\n\n– Altered source versions must be plainly marked as such, and must not\n  be misrepresented as being the original software.\n\n– This notice may not be removed or altered from any source distribution."
   }
  ]
 }
