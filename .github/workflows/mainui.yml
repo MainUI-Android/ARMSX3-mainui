@@ -177,7 +177,19 @@ jobs:
         env:
           CFLAGS: -w
           CXXFLAGS: -w
-        run: ./gradlew :app:assembleGithubRelease -Parmsx3.minSdk=$ANDROID_API -Parmsx3.needsDotprod=${{ contains(env.ARM_MARCH, 'dotprod') }} -Dorg.gradle.jvmargs="-Xmx6g -Dfile.encoding=UTF-8" --stacktrace
+        # Some runners are throttled by a repository for a while (Maven Central's HTTP 429); Gradle then
+        # reports the plugin as "not found". Longer HTTP retries, and one more try after a resolution failure.
+        run: |
+          gradle() {
+            ./gradlew :app:assembleGithubRelease -Parmsx3.minSdk=$ANDROID_API -Parmsx3.needsDotprod=${{ contains(env.ARM_MARCH, 'dotprod') }} -Dorg.gradle.jvmargs="-Xmx6g -Dfile.encoding=UTF-8" --stacktrace \
+              -Dorg.gradle.internal.repository.max.tentatives=6 -Dorg.gradle.internal.repository.initial.backoff=2000 2>&1 | tee "$RUNNER_TEMP/gradle.log"
+            return "${PIPESTATUS[0]}"
+          }
+          if gradle; then exit 0; fi
+          grep -qE 'was not found in any of the following sources|Could not (resolve|GET|HEAD)' "$RUNNER_TEMP/gradle.log" || exit 1
+          echo "::warning title=Plugin repositories::Dependency resolution failed on this runner; building again in 2 minutes."
+          sleep 120
+          gradle
       - name: Sign
         id: sign
         env:
