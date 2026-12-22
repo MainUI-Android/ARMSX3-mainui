@@ -138,7 +138,8 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
         changeCheck = scope.launch {
             val games = state.value.allGames
             val missing = withContext(Dispatchers.IO) {
-                if (repository.changedSinceScan()) repository.missingGames(games) else null
+                if (repository.changedSinceScan() || repository.iconsChanged(games)) repository.missingGames(games)
+                else null
             } ?: return@launch
             if (missing.isNotEmpty()) {
                 android.util.Log.i("ARMSX3-Scan", "${missing.size} game(s) no longer on disk, hidden until the rescan")
@@ -163,6 +164,10 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                 error = null,
             )
             val result = runCatching { repository.scan(directories) }
+            if (com.armsx2.DiscIcons.replaced) {
+                com.armsx2.DiscIcons.replaced = false
+                com.armsx2.DiscIcons.version.intValue++
+            }
             result.onSuccess { games ->
                 pendingInitialScan = false
                 state.value = buildState(

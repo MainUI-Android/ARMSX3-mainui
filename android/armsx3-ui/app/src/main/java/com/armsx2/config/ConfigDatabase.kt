@@ -389,6 +389,29 @@ object ConfigDatabase {
         "BLJM67005" to "Core:\n  SPU Block Size: Mega\n  Stub PPU Traps: 20\n",
         "BCAS25005" to "Core:\n  SPU Block Size: Mega\n  Stub PPU Traps: 20\n",
 
+        // Ratchet & Clank: Full Frontal Assault / QForce: Relaxed ZCULL Sync. The RSX stopped about 13
+        // times a frame to wait for every occlusion result (16 ms a frame on the Odin 3), so it dipped
+        // to 26-29 fps; relaxed, it holds its 30 with nothing drawn wrong (user, Odin 3, 12-20). Strict
+        // Rendering Mode from RPCS3's database stays on for the HUD meters.
+        "BCUS98380" to "Video:\n  Relaxed ZCULL Sync: true\n",
+        "BCES01594" to "Video:\n  Relaxed ZCULL Sync: true\n",
+        "NPUA80642" to "Video:\n  Relaxed ZCULL Sync: true\n",
+        "NPEA00378" to "Video:\n  Relaxed ZCULL Sync: true\n",
+        "BCES01626" to "Video:\n  Relaxed ZCULL Sync: true\n",
+        "BCAS01594" to "Video:\n  Relaxed ZCULL Sync: true\n",
+        "NPJA00089" to "Video:\n  Relaxed ZCULL Sync: true\n",
+        "XCUS00001" to "Video:\n  Relaxed ZCULL Sync: true\n",
+        "XCES00001" to "Video:\n  Relaxed ZCULL Sync: true\n",
+
+        // Super Mario Galaxy (Nebulega homebrew port): the star pointer reads the depth under it by copying
+        // depth pixels out of video memory, so the depth buffer has to be written back for it to see
+        // anything; without it the pointer could not grab blue stars or collect star bits.
+        "SMGP00001" to "Video:\n  Write Depth Buffer: true\n",
+
+        // sm64coopdx (PS3 port): an online game, so it starts with the network on. The app keeps the
+        // network off otherwise, and the lobby list would stay empty. A per-game choice still wins.
+        "COOPDX001" to "Net:\n  Internet enabled: Connected\n",
+
         // God of War III: SPU XFloat Accuracy Relaxed. At the default (Approximate) its cutscenes
         // render with graphical errors, and Relaxed clears them (user, Odin 3, 11-06). Relaxed keeps
         // the approximate path only for FCGT, FNMS, FREST and FRSQEST (system_config_types.h).

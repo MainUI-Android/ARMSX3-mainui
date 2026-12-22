@@ -4266,6 +4266,28 @@ public:
 				ensure(m_block->block_end);
 			}
 
+			// ARMSX3: a block can end in an exit that the analyser read as going on. An indirect branch
+			// to the next instruction that disables interrupts (bid) leaves the function when nothing
+			// registered the next instruction as a target, but the analyser follows the code after it,
+			// so a later branch in that code still counts as one from this block, and the block it
+			// reaches gets a PHI entry for a block that never branches there. LLVM rejects the whole
+			// function, and the compile failure takes the game down (Blades of Time BLES01395, SPU Block
+			// Size Safe, 0x898: bid at 0xacc, then brhnz to 0x9a8 at 0xb1c). The code after the exit runs
+			// through the dispatcher in a function of its own, so the entry is dropped.
+			for (llvm::BasicBlock& bb : *m_function)
+			{
+				for (llvm::PHINode& phi : bb.phis())
+				{
+					for (u32 i = phi.getNumIncomingValues(); i--;)
+					{
+						if (!llvm::is_contained(llvm::predecessors(&bb), phi.getIncomingBlock(i)))
+						{
+							phi.removeIncomingValue(i, false);
+						}
+					}
+				}
+			}
+
 			// ARMSX3: the dominator trees below read every block's terminator, and since LLVM 23
 			// getTerminator() no longer answers null for a block without one (LLVM 22 took that block for
 			// an exit). An empty block nothing branches to, made by a pattern that then went another way,
@@ -11338,7 +11360,10 @@ public:
 			const auto self = add_block(m_entry);
 			const auto exit = add_block_indirect(op, addr);
 			const auto next = add_block_next();
-			const auto is_self = m_ir->CreateICmpEQ(addr.value, m_ir->getInt32(m_entry));
+			// Compare with where the entry is in this run, not where it was when compiled: the same
+			// program also runs when the code is loaded at another address, and a return address that
+			// happens to equal the old entry must leave the program, not loop (Ratchet & Clank FFA).
+			const auto is_self = m_ir->CreateICmpEQ(addr.value, m_ir->CreateAnd(get_pc(m_entry), 0x3fffc));
 			const auto taken = m_ir->CreateSelect(is_self, m_ir->getInt32(1), m_ir->getInt32(2));
 			const auto sw = m_ir->CreateSwitch(m_ir->CreateSelect(cond, taken, m_ir->getInt32(0)), next, 2);
 			sw->addCase(m_ir->getInt32(1), self);

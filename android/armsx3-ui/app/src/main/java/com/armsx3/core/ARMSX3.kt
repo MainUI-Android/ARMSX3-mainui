@@ -107,6 +107,9 @@ class ARMSX3 {
     /** Let the core play its overlay sounds (trophy, dialogs, on-screen keyboard) through the
      *  app's own sound pool. False on a core that predates this, which stays silent. */
     external fun installSoundBridge(): Boolean
+
+    /** A song from a game's own music player ended (GameMusic): the game moves to the next. */
+    external fun gameMusicEnded()
     /** Install several .pkg parts of one split package together, in order. */
     external fun installSplitPkg(fds: IntArray, progressId: Long): Boolean
     /** Delete an installed title's directory. Refused for paths outside dev_hdd0/game. */
@@ -177,6 +180,9 @@ class ARMSX3 {
      *  (RIGHT, LEFT, UP, DOWN, TRIANGLE, CIRCLE, CROSS, SQUARE, L1, R1, L2, R2),
      *  each 1..255, or 0 to leave that button digital. */
     external fun overlayPadPressure(port: Int, values: IntArray): Boolean
+
+    // How many times the game has read this pad port; -1 when the core can't say.
+    external fun padReadCount(port: Int): Long
     /** One key transition for the emulated PS3 keyboard (cellKb).
      *
      *  [androidKeyCode] is an android.view.KeyEvent keycode and [unicode] is what
